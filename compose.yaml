@@ -1,0 +1,32 @@
+services:
+  iqn-cvar:
+    container_name: rainbow-agent
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "1000:1000"
+    network_mode: bridge
+    restart: on-failure 
+    #restart: unless-stopped
+    stop_grace_period: 60s
+    entrypoint: ["/app/entrypoint.sh"]    
+    volumes:
+      - .:/app:z
+      - ${HOME}/.m2:/var/maven/.m2:z
+    environment:
+      - TZ=America/New_York
+      - SPRING_PROFILES_ACTIVE=dev
+      - JAVA_HOME=/usr/lib/jvm/java-25-openjdk
+      - JAVA_TOOL_OPTIONS=-XX:+UseG1GC -Xms4g -Xmx16g
+      - MAVEN_CONFIG=/var/maven/.m2
+      - MVN_HOME=/var/maven
+      - MAVEN_OPTS=-Dmaven.repo.local=/var/maven/.m2/repository -Dhttp.protocol.allow-circular-redirects=true -Dmaven.wagon.http.cookiePolicy=ignore
+      - PROJECTX_USERNAME
+      - PROJECTX_APIKEY
+      - ACCOUNT_ID
+      - CONTRACT_ID
+# use the docker bridge by default
+networks:
+  default:
+    external: true
+    name: bridge

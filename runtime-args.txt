@@ -1,0 +1,171 @@
+        // Parse execution variables or gracefully drop into defaults
+        String mode      = getArgValue(args, "--mode", "live").toLowerCase();
+        String source    = getArgValue(args, "--source", "projectx").toLowerCase();
+        String symbol    = getArgValue(args, "--symbol", "CON.F.US.MNQ.Z26");
+        int timeframe    = Integer.parseInt(getArgValue(args, "--timeframe", "5"));
+        int pollInterval = Integer.parseInt(getArgValue(args, "--poll", "10"));
+         // default to the envrionment...
+        double stopLoss   = Double.parseDouble(getArgValue(args, "--stop-loss",
+                                System.getenv("STOP_LOSS") != null ? System.getenv("STOP_LOSS") : "15.0"));
+        double takeProfit = Double.parseDouble(getArgValue(args, "--take-profit",
+                                System.getenv("TAKE_PROFIT") != null ? System.getenv("TAKE_PROFIT") : "45.0"));
+        double slippage   = Double.parseDouble(getArgValue(args, "--slippage",
+                                System.getenv("SLIPPAGE") != null ? System.getenv("SLIPPAGE") : "0.50"));
+
+
+	    private final double slippagePoints = 0.50;  // 2 NQ Ticks execution drag
+	    private final double stopLossPoints = 15.00; // Hard liquidation boundary ($300 per contract risk)
+	    private final double takeProfitPoints = 45.00; // Target profit limit boundary ($900 per contract reward)
+java -jar target/simple-projectx-client-1.0-SNAPSHOT.jar
+
+
+--mode live --source yfinance --symbol NQ=F --multiplier 20.0 --timeframe 5 --poll 10 --stop-loss 15.0 --take-profit 45.0 --slippage 0.50 --profit-target 4000 --max-drawdown 1000
+
+--mode live --source yfinance --symbol MNQ=F --multiplier 2.0 --timeframe 5 --poll 10 --stop-loss 15.0 --take-profit 45.0 --slippage 0.50 --profit-target 4000 --max-drawdown 1000
+
+--mode backtest --stop-loss 20 --take-profit 60 --profit-target 5000 --max-drawdown 800 --multiplier 2.0
+
+--mode backtest --symbol NQ=F --multiplier 20.0 --timeframe 5 --stop-loss 15.0 --take-profit 45.0 --slippage 0.50 --profit-target 4000 --max-drawdown 1000
+
+java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --mode backtest --symbol NQ=F --multiplier 20.0 --timeframe 5 --stop-loss 15.0 --take-profit 45.0 --slippage 0.50 --profit-target 4000 --max-drawdown 1000 --append-history true 2>&1 | tee -a logs/ddqn-baktest.log
+
+ java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar  --mode live --source yfinance --symbol NQ=F --multiplier 20.0 --timeframe 5 --poll 10 --stop-loss 15.0 --take-profit 45.0 --slippage 0.50 --profit-target 4000 --max-drawdown 1000 2>&1 | tee -a logs/ddqn-live-execution.log
+
+
+ MNQ pricing adjustment:
+--contracts 2 --contract-mult 2.0 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000
+
+ java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --mode backtest --symbol NQ=F --contracts 2 --multiplier 2.0 --timeframe 5 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 --append-history true 2>&1 | tee -a logs/ddqn-baktest.log
+
+java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar  --mode live --source yfinance --symbol NQ=F --contracts 2 --multiplier 2.0 --timeframe 5 --poll 20 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 2>&1 | tee -a logs/ddqn-live-execution.log
+
+
+################
+ backtest logs:
+
+grep -B 3 -A 11 -ie 'STRATEGY[A-Za-z ]*Report' ddqn-baktest.log >> strategy-report.log
+grep -B 16 -A 25 -ie 'BACKTEST[A-Za-z ]*Report' ddqn-baktest.log >> lifecycle-report.log
+
+for i in {1..10}; do your_command; done
+
+for i in {1..10}; do java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --mode backtest --symbol NQ=F --multiplier 20.0 --timeframe 5 --stop-loss 15.0 --take-profit 45.0 --slippage 0.50 --profit-target 4000 --max-drawdown 1000 --append-history true 2>&1 | tee -a logs/ddqn-baktest.log; done
+
+
+##################
+Dueling Q Networks
+
+
+--arch dueling
+--hidden-dim
+--lr
+
+
+$ java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --arch dueling --mode backtest --symbol NQ=F --contracts 2 --multiplier 2.0 --timeframe 5 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 --append-history true 2>&1 | tee -a logs/ddqn-dueling-train.log
+
+grep -B 22 -A 34 -ie 'DDQN LIFECYCLE[A-Za-z ]*Report' ddqn-dueling-train.log >> lifecycle-report.log
+grep -B 3 -A 9 -ie 'STRATEGY[A-Za-z ]*Report' ddqn-dueling-train.log >> strategy-report.log
+grep -B 3 -A 9 -ie 'CHECKPOINT[A-Za-z ]*(READ-ONLY)' ddqn-dueling-evalbest.log >> checkpoint-report.log
+
+## Estimated Sharpe Ratio greater than 1...
+grep -B 3 -A 9 -ie 'STRATEGY[A-Za-z ]*Report' rainbow_iqn-train.log | grep -B 12  -E 'Ratio: ([2-9]|[1-9][0-9]+|1\.[0-9]*[1-9])'
+
+## CalibrationPlotterUtil
+java -cp target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar \
+  net.daveray.ddqn.util.CalibrationPlotterUtil \
+  logs/rainbow_iqn-train.log \
+  logs/calibrated_refit_trades.tsv \
+  logs/calibration_report.html
+
+
+
+
+cp -f data/nq_dueling_weights_best.bin data/walkforward-weights.bin
+
+java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --arch dueling --weights data/walkforward-weights.bin --mode live --source yfinance --symbol NQ=F --contracts 1 --multiplier 2.0 --timeframe 5 --poll 20 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 2>&1 | tee -a logs/doubleqnet-live-walkforward.log
+
+
+LIFECYCLE REPORT:
+grep -B 5 -A 11 -ie 'STRATEGY[A-Za-z ]*Report' -ie "DDQN LIFECYCLE" -ie "Boot Policy State" duel-ddqn-live-walkforward.log >> duel-ddqn-live-walk-lifecycle-report.log
+
+
+
+#############
+Noisy Dueling 3 Step returns
+
+$ java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --arch noisy_dueling --mode backtest --n-step 3 --symbol NQ=F --contracts 2 --multiplier 2.0 --timeframe 5 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 --weights data/nq_noisy_dueling_weights.bin --append-history true 2>&1 | tee -a logs/noisy_dueling-train.log
+
+train:
+java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-withdependencies.jar --arch noisy_dueling --mode backtest --n-step 3
+
+test:
+java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-withdependencies.jar --arch noisy_dueling  --mode eval --eval-episodes 25 --weights data/nq_noisy_dueling_weights_best.bin
+
+
+
+#############
+Rainbow IQN + CVaR
+
+$ java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --arch rainbow_iqn --mode backtest --n-step 3 --num-quantiles 32 --cvar-alpha 0.25 --symbol NQ=F --contracts 2 --multiplier 2.0 --timeframe 5 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 --weights data/nq_rainbow_iqn_weights.bin --append-history true 2>&1 | tee -a logs/rainbow_iqn-train.log
+
+
+
+train:
+ java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-withdependencies.jar --arch rainbow_iqn --mode backtest --n-step 3 --num-quantiles 32 --cvar-alpha 0.25
+
+test:
+java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-withdependencies.jar --arch rainbow_iqn --mode eval --cvar-alpha 1.0 --eval-episodes 25 --weights data/nq_rainbow_iqn_weights_best.bin
+
+ - Risk-Neutral (alpha = 1.00)
+ - Moderate Tail-Averse (alpha = 0.50)
+ - Conservative Left-Tail CVaR (alpha = 0.25)
+
+
+
+######
+calibrate mode for pre-training rainbow_iqn
+--folds 2 does not split the dataset into two 50/50 halves; instead, it creates
+two expanding chronological folds where the first ~67% of your data is the base
+training set and the remaining ~33% is split into two sequential out-of-sample
+validation blocks.
+--max-updates 40000 (The Overfitting Ceiling) The total number of Adam optimizer
+backpropagation steps (agent.train() calls) each fold will run before stopping.
+--milestone-step 2500 (The Checkpoint Evaluation Interval) How often Stage 1
+pauses training to test the current weights on the untouched validation slice.
+
+
+java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar \
+  --arch rainbow_iqn \
+  --n-step 6 \
+  --num-quantiles 32 \
+  --cvar-alpha 0.25 \
+  --mode calibrate \
+  --folds 2 \
+  --max-updates 40000 \
+  --milestone-step 2500 \
+  --symbol NQ=F \
+  --contracts 2 \
+  --multiplier 2.0 \
+  --timeframe 5 \
+  --stop-loss 25.0 \
+  --take-profit 50.0 \
+  --slippage 0.25 \
+  --profit-target 4000 \
+  --max-drawdown 1000 \
+  --weights data/nq_rainbow_iqn_weights.bin --append-history true 2>&1 | tee -a logs/rainbow_iqn-train.log
+
+
+
+
+###### EVAL MODE
+  $ java -jar ./target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar --arch rainbow_iqn --mode eval --n-step 6 --num-quantiles 32 --cvar-alpha 0.25 --symbol NQ=F --contracts 2 --multiplier 2.0 --timeframe 5 --stop-loss 25.0 --take-profit 50.0 --slippage 0.25 --profit-target 4000 --max-drawdown 1000 --weights data/nq_rainbow_iqn_weights_best.bin --append-history true 2>&1 | tee -a logs/rainbow_iqn-eval.log
+
+
+
+
+
+
+
+
+
+
+

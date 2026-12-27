@@ -1,0 +1,27 @@
+# Build outputs
+target/
+*.class
+*.jar
+*.war
+
+# Model checkpoints & market datasets (archived separately)
+*.bin
+data/*.csv
+data/stash/
+data/train/
+
+# Logs & scratch artifacts
+logs/
+*.log
+*.tmp
+src/main/java/all_sources
+
+# IDE & OS metadata
+.classpath
+.project
+.settings/
+.idea/
+*.iml
+.DS_Store
+
+
