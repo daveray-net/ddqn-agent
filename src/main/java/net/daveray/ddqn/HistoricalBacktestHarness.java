@@ -3,6 +3,8 @@ package net.daveray.ddqn;
 import net.daveray.ddqn.agent.DDQNAgent;
 import net.daveray.ddqn.calib.WalkForwardCalibrator;
 import net.daveray.ddqn.calib.WalkForwardCalibrator.CalibrationConfig;
+import net.daveray.ddqn.calib.WalkForwardRefitRunner;
+import net.daveray.ddqn.calib.WalkForwardRefitRunner.RefitConfig;
 import net.daveray.ddqn.data.CsvFileFeedAdapter;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv.Bar1M;
@@ -53,6 +55,11 @@ import net.daveray.ddqn.util.ModelCheckpointUtil;
  * Historical Backtest, Read-Only Checkpoint Evaluation, and Two-Stage Walk-Forward Calibration Harness.
  * Delegates financial accounting to TradingStatsTracker, RL telemetry to TrainingStatsTracker,
  * checkpoint persistence checks to ModelCheckpointUtil, and two-stage calibration/refit to WalkForwardCalibrator.
+ * Historical Backtest, Read-Only Checkpoint Evaluation, Two-Stage Walk-Forward Calibration,
+ * and Weekend Rolling Walk-Forward Refit Harness.
+ * Delegates financial accounting to TradingStatsTracker, RL telemetry to TrainingStatsTracker
+ * (with explicit NetworkArchitecture wiring for NoisyNet-aware reporting), checkpoint persistence
+ * checks to ModelCheckpointUtil, calibration to WalkForwardCalibrator, and rolling refits to WalkForwardRefitRunner.
  */
 public class HistoricalBacktestHarness {
     static final String csvPath = "data/NQ_1M_Historical.csv";
@@ -99,7 +106,8 @@ public class HistoricalBacktestHarness {
         // Configure financial accounting rules (slippage + commissions/fees) and trade ledger file
         AccountRules rules = new AccountRules(slippage, contractMult, profitTarget, maxDrawdown, 0.50, 0.72);
         TradingStatsTracker tradingStats = new TradingStatsTracker(10_000, rules, tradeLedgerPath);
-        TrainingStatsTracker trainingStats = new TrainingStatsTracker(activeWeightsFile, activeBestWeightsFile, epsilonPolicy);
+        TrainingStatsTracker trainingStats = new TrainingStatsTracker(
+                activeWeightsFile, activeBestWeightsFile, epsilonPolicy, activeConfig.architecture());
         env.setStatsTracker(tradingStats);
 
         for (int ep = 1; ep <= trainingEpisodes; ep++) {
@@ -201,7 +209,8 @@ public class HistoricalBacktestHarness {
 
         AccountRules rules = new AccountRules(slippage, contractMult, profitTarget, maxDrawdown, 0.50, 0.72);
         TradingStatsTracker tradingStats = new TradingStatsTracker(10_000, rules, evalTradeLedgerPath);
-        TrainingStatsTracker evalStats = new TrainingStatsTracker(targetWeightsFile, evalPolicy);
+        TrainingStatsTracker evalStats = new TrainingStatsTracker(
+                targetWeightsFile, evalPolicy, activeConfig.architecture());
         env.setStatsTracker(tradingStats);
 
         for (int ep = 1; ep <= episodes; ep++) {
@@ -259,6 +268,33 @@ public class HistoricalBacktestHarness {
                 contracts, activeConfig, calibConfig
         );
         calibrator.execute();
+    }
+
+    /**
+     * Runs a Weekend Rolling Walk-Forward Refit from an existing production checkpoint
+     * with scaled-down learning rate, recency-boosted episode sampling, and a Shadow Gate.
+     */
+    public static void runWeekendRefit(String symbol, double slippage, double stopLoss, double takeProfit,
+                                       double contractMult, double profitTarget, double maxDrawdown,
+                                       int contracts, boolean appendHistory, NetworkConfig netConfig,
+                                       RefitConfig refitConfig) {
+        NetworkConfig activeConfig = (netConfig != null) ? netConfig : NetworkConfig.rainbowIqnDefault();
+        CsvFileFeedAdapter feed = initializeFeed(symbol, appendHistory, "[REFIT]",
+                String.format("Arch: %s | Weights: %s | LR Scale: %.2fx | Updates: %d",
+                        activeConfig.architecture(), activeConfig.weightsPath(),
+                        refitConfig.lrScale(), refitConfig.refitGradientUpdates()));
+        if (feed == null) {
+            return;
+        }
+
+        Bar1M[] bar1mArray = feed.getAllCachedBars().toArray(new Bar1M[0]);
+        WalkForwardRefitRunner runner = new WalkForwardRefitRunner(
+                bar1mArray, symbol, LOOKBACK_5M_COUNT,
+                slippage, stopLoss, takeProfit,
+                contractMult, profitTarget, maxDrawdown,
+                contracts, activeConfig, refitConfig
+        );
+        runner.execute();
     }
 
     private static CsvFileFeedAdapter initializeFeed(String symbol, boolean appendHistory, String tag, String details) {

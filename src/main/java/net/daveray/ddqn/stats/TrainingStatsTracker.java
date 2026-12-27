@@ -14,8 +14,9 @@ import net.daveray.ddqn.net.NetworkArchitecture;
 /**
  * Isolated Reinforcement Learning & Neural Network training/evaluation telemetry tracker.
  * Tracks episode outcomes, optimization curves, rolling window summaries, checkpoint health,
- * Top-K Sharpe x ProfitFactor checkpoint promotion, epsilon exploration decay, walk-forward
- * calibration peak-and-decay curves, read-only evaluation aggregates, and latest data candle timestamp.
+ * Top-K Sharpe x ProfitFactor checkpoint promotion, NoisyNet-aware epsilon exploration reporting,
+ * 3-way episode outcome classification (TargetWin / DrawdownBust / WindowTimeout),
+ * walk-forward calibration peak-and-decay curves, read-only evaluation aggregates, and latest data candle timestamp.
  */
 public class TrainingStatsTracker {
 
@@ -78,14 +79,20 @@ public class TrainingStatsTracker {
     private final String weightsFilePath;
     private final String bestWeightsFilePath;
     private final EpsilonPolicy epsilonPolicy;
+    private final NetworkArchitecture architecture;
     private final double initialEpsilon;
     private final String initialPolicyState;
     private final List<EpisodeMetrics> episodeHistory = new ArrayList<>();
     private final List<CalibrationMilestoneMetrics> calibrationHistory = new ArrayList<>();
     private final List<RankedCheckpoint> topCheckpoints = new ArrayList<>();
 
-    private int sessionWins = 0;
-    private int sessionLosses = 0;
+    // 3-way episode outcome counters (Target Wins vs. Drawdown Busts vs. Window Timeouts)
+    private int targetWins = 0;
+    private int drawdownBusts = 0;
+    private int windowTimeouts = 0;
+    private int positiveTimeouts = 0;
+    private int nonPositiveTimeouts = 0;
+
     private String lastCandleTimestamp = "";
 
     // Best-checkpoint qualification state (moved out of HistoricalBacktestHarness)
@@ -107,15 +114,49 @@ public class TrainingStatsTracker {
     private int evalPfWeightTrades = 0;
 
     public TrainingStatsTracker(String weightsFilePath, EpsilonPolicy epsilonPolicy) {
-        this(weightsFilePath, null, epsilonPolicy);
+        this(weightsFilePath, null, epsilonPolicy, null);
     }
 
     public TrainingStatsTracker(String weightsFilePath, String bestWeightsFilePath, EpsilonPolicy epsilonPolicy) {
+        this(weightsFilePath, bestWeightsFilePath, epsilonPolicy, null);
+    }
+
+    public TrainingStatsTracker(String weightsFilePath, EpsilonPolicy epsilonPolicy, NetworkArchitecture architecture) {
+        this(weightsFilePath, null, epsilonPolicy, architecture);
+    }
+
+    public TrainingStatsTracker(String weightsFilePath, String bestWeightsFilePath,
+                                EpsilonPolicy epsilonPolicy, NetworkArchitecture architecture) {
         this.weightsFilePath = weightsFilePath;
         this.bestWeightsFilePath = bestWeightsFilePath;
         this.epsilonPolicy = Objects.requireNonNull(epsilonPolicy, "epsilonPolicy must not be null");
-        this.initialEpsilon = epsilonPolicy.current();
-        this.initialPolicyState = epsilonPolicy.describeState();
+        this.architecture = (architecture != null) ? architecture : inferArchitectureFromPath(weightsFilePath);
+        this.initialEpsilon = effectiveEpsilon();
+        this.initialPolicyState = describeEffectivePolicyState();
+    }
+
+    private static NetworkArchitecture inferArchitectureFromPath(String path) {
+        if (path == null) return NetworkArchitecture.SINGLE;
+        String lower = path.toLowerCase(Locale.ROOT);
+        if (lower.contains("rainbow") || lower.contains("iqn")) return NetworkArchitecture.RAINBOW_IQN;
+        if (lower.contains("noisy")) return NetworkArchitecture.NOISY_DUELING;
+        if (lower.contains("dueling")) return NetworkArchitecture.DUELING;
+        return NetworkArchitecture.SINGLE;
+    }
+
+    private boolean usesNoisyNets() {
+        return architecture != null && architecture.usesNoisyNets();
+    }
+
+    private double effectiveEpsilon() {
+        return usesNoisyNets() ? 0.0 : epsilonPolicy.current();
+    }
+
+    private String describeEffectivePolicyState() {
+        if (usesNoisyNets()) {
+            return String.format("NOISY_NETS_ACTIVE (%s | Eps: 0.0000 | Factorized Gaussian Exploration)", architecture);
+        }
+        return epsilonPolicy.describeState();
     }
 
     public void updateLastCandleTimestamp(String timestamp) {
@@ -130,15 +171,23 @@ public class TrainingStatsTracker {
 
     public EpisodeMetrics recordEpisode(int episodeNumber, int stepsExecuted,
                                         TradingStatsTracker.PerformanceSnapshot financialSnapshot) {
+        double epDollars = financialSnapshot.netDollars();
+
         if (financialSnapshot.profitTargetHit()) {
-            sessionWins++;
+            targetWins++;
             rollingWins++;
             evalTargetHits++;
+        } else if (financialSnapshot.drawdownBreached()) {
+            drawdownBusts++;
         } else {
-            sessionLosses++;
+            windowTimeouts++;
+            if (epDollars > 0.0) {
+                positiveTimeouts++;
+            } else {
+                nonPositiveTimeouts++;
+            }
         }
 
-        double epDollars = financialSnapshot.netDollars();
         rollingPnLDollars += epDollars;
 
         evalCumulativeNetDollars += epDollars;
@@ -160,7 +209,7 @@ public class TrainingStatsTracker {
         EpisodeMetrics metrics = new EpisodeMetrics(
                 episodeNumber,
                 stepsExecuted,
-                epsilonPolicy.current(),
+                effectiveEpsilon(),
                 financialSnapshot
         );
         episodeHistory.add(metrics);
@@ -384,14 +433,17 @@ public class TrainingStatsTracker {
 
     public void printEpisodeBanner(EpisodeMetrics metrics) {
         TradingStatsTracker.PerformanceSnapshot fin = metrics.financialSnapshot();
-        System.out.printf("Episode %2d Complete | Intercepted %d Windows | Realized Net PnL: %+.2f pts ($%+.2f) | Trades: %d | Sharpe: %.2f | ExplRate (Eps): %.4f%n",
+        String epsLabel = usesNoisyNets()
+                ? "0.0000 (NoisyNets)"
+                : String.format(Locale.US, "%.4f", metrics.endEpsilon());
+        System.out.printf("Episode %2d Complete | Intercepted %d Windows | Realized Net PnL: %+.2f pts ($%+.2f) | Trades: %d | Sharpe: %.2f | ExplRate (Eps): %s%n",
                 metrics.episodeNumber(),
                 metrics.stepsExecuted(),
                 fin.netPoints(),
                 fin.netDollars(),
                 fin.totalTrades(),
                 fin.sharpeRatio(),
-                metrics.endEpsilon());
+                epsLabel);
         System.out.flush();
     }
 
@@ -418,14 +470,17 @@ public class TrainingStatsTracker {
         if (episodeNumber % 10 != 0) {
             return;
         }
+        String epsLabel = usesNoisyNets()
+                ? "0.0000 (NoisyNets)"
+                : String.format(Locale.US, "%.4f", effectiveEpsilon());
         System.out.println("--------------------------------------------------------");
-        System.out.printf("[ROLLING 10-EP SUMMARY | Episodes %d-%d] Wins: %d/10 (%.0f%%) | Avg Net PnL: $%+.2f | Eps: %.4f%n",
+        System.out.printf("[ROLLING 10-EP SUMMARY | Episodes %d-%d] Wins: %d/10 (%.0f%%) | Avg Net PnL: $%+.2f | Eps: %s%n",
                 episodeNumber - 9,
                 episodeNumber,
                 rollingWins,
                 (rollingWins / 10.0) * 100.0,
                 rollingPnLDollars / 10.0,
-                epsilonPolicy.current());
+                epsLabel);
         System.out.println("--------------------------------------------------------");
         System.out.flush();
         rollingWins = 0;
@@ -435,7 +490,7 @@ public class TrainingStatsTracker {
     /**
      * Builds an immutable summary of all recorded read-only evaluation episodes.
      */
-    public EvaluationSummary buildEvaluationSummary(NetworkArchitecture architecture, String evalLedgerPath) {
+    public EvaluationSummary buildEvaluationSummary(NetworkArchitecture arch, String evalLedgerPath) {
         int episodes = episodeHistory.size();
         double avgNetDollars = (episodes > 0) ? (evalCumulativeNetDollars / episodes) : 0.0;
         double avgProfitFactor = (evalPfWeightTrades > 0) ? (evalWeightedProfitFactorSum / evalPfWeightTrades) : 0.0;
@@ -444,7 +499,7 @@ public class TrainingStatsTracker {
 
         return new EvaluationSummary(
                 weightsFilePath,
-                architecture,
+                arch,
                 episodes,
                 evalTotalTrades,
                 evalPositiveEpisodes,
@@ -461,8 +516,8 @@ public class TrainingStatsTracker {
     /**
      * Prints the aggregated multi-window read-only checkpoint evaluation report.
      */
-    public void printEvaluationReport(NetworkArchitecture architecture, String evalLedgerPath) {
-        EvaluationSummary summary = buildEvaluationSummary(architecture, evalLedgerPath);
+    public void printEvaluationReport(NetworkArchitecture arch, String evalLedgerPath) {
+        EvaluationSummary summary = buildEvaluationSummary(arch, evalLedgerPath);
         int episodes = summary.episodesEvaluated();
         double avgTrades = (episodes > 0) ? ((double) summary.totalTradesExecuted() / episodes) : 0.0;
         double posPct = (episodes > 0) ? ((summary.positiveEpisodes() * 100.0) / episodes) : 0.0;
@@ -488,7 +543,7 @@ public class TrainingStatsTracker {
      * Constructs and outputs the complete backtest / live-session lifecycle verification report.
      */
     public void printLifecycleReport() {
-        double latestEpsilon = epsilonPolicy.current();
+        double latestEpsilon = effectiveEpsilon();
         String candleLabel = (lastCandleTimestamp != null && !lastCandleTimestamp.isBlank())
                 ? lastCandleTimestamp
                 : "N/A";
@@ -500,8 +555,9 @@ public class TrainingStatsTracker {
                 ? ((initialEpsilon - latestEpsilon) / initialEpsilon) * 100.0
                 : 0.0;
 
-        int totalEpisodes = sessionWins + sessionLosses;
-        double winRatio = (totalEpisodes > 0) ? ((double) sessionWins / totalEpisodes) * 100.0 : 0.0;
+        int totalEpisodes = targetWins + drawdownBusts + windowTimeouts;
+        double targetWinRatio = (totalEpisodes > 0) ? ((double) targetWins / totalEpisodes) * 100.0 : 0.0;
+        double survivalRatio = (totalEpisodes > 0) ? ((double) (targetWins + windowTimeouts) / totalEpisodes) * 100.0 : 0.0;
 
         EpisodeMetrics firstEp = episodeHistory.isEmpty() ? null : episodeHistory.getFirst();
         EpisodeMetrics lastEp = episodeHistory.isEmpty() ? null : episodeHistory.getLast();
@@ -531,21 +587,29 @@ public class TrainingStatsTracker {
             }
         }
         System.out.println("--------------------------------------------------------");
-        System.out.println("            Session Win/Loss Records                    ");
+        System.out.println("            Session Episode Outcome Breakdown           ");
         System.out.println("--------------------------------------------------------");
         System.out.printf("• Total Episodes Executed: %d%n", totalEpisodes);
-        System.out.printf("• Target Milestone Wins  : %d accounts closed in profit%n", sessionWins);
-        System.out.printf("• Account Drawdown Losses: %d account liquidations / timeouts%n", sessionLosses);
-        System.out.printf("• Session Win Ratio Score: %.2f%%%n", winRatio);
+        System.out.printf("• Target Milestone Wins  : %d (+Profit Target reached)%n", targetWins);
+        System.out.printf("• Drawdown Busts         : %d (-Max Drawdown breached)%n", drawdownBusts);
+        System.out.printf("• Window Timeouts        : %d (%d profitable / %d flat-or-neg, no bust)%n",
+                windowTimeouts, positiveTimeouts, nonPositiveTimeouts);
+        System.out.printf("• Target Win Rate        : %.2f%% | Non-Bust Survival Rate: %.2f%%%n",
+                targetWinRatio, survivalRatio);
         System.out.println("--------------------------------------------------------");
-        System.out.println("            Epsilon Exploration Decay Dynamics          ");
+        System.out.println("            Exploration Policy & Epsilon Dynamics       ");
         System.out.println("--------------------------------------------------------");
         System.out.printf("• Execution Run Mode     : %s%n", epsilonPolicy.runMode());
         System.out.printf("• Boot Policy State      : %s%n", initialPolicyState);
-        System.out.printf("• Final Policy State     : %s%n", epsilonPolicy.describeState());
-        System.out.printf("• Initial Session Epsilon: %.4f%n", initialEpsilon);
-        System.out.printf("• Final Session Epsilon  : %.4f (Lower = More trust in NN models)%n", latestEpsilon);
-        System.out.printf("• Cumulative Exploration : %s%.2f%%%n", (percentDecay > 0.0) ? "-" : "", percentDecay);
+        System.out.printf("• Final Policy State     : %s%n", describeEffectivePolicyState());
+        if (usesNoisyNets()) {
+            System.out.printf("• Effective Epsilon      : 0.0000 (NoisyNets Active - raw epsilonPolicy: %.4f)%n",
+                    epsilonPolicy.current());
+        } else {
+            System.out.printf("• Initial Session Epsilon: %.4f%n", initialEpsilon);
+            System.out.printf("• Final Session Epsilon  : %.4f (Lower = More trust in NN models)%n", latestEpsilon);
+            System.out.printf("• Cumulative Exploration : %s%.2f%%%n", (percentDecay > 0.0) ? "-" : "", percentDecay);
+        }
         System.out.println("--------------------------------------------------------");
         System.out.println("            Optimization Curve Trajectory               ");
         System.out.println("--------------------------------------------------------");

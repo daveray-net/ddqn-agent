@@ -15,7 +15,7 @@ import net.daveray.ddqn.net.RainbowIQNNetwork;
  * Offline binary checkpoint inspector aligned with DenseLayer, NoisyDenseLayer,
  * SingleStreamQNetwork, DuelingQNetwork, NoisyDuelingQNetwork, and RainbowIQNNetwork binary streams.
  * Reports inferred input stateDim, network layer topology summary, weight/bias statistics,
- * sigma noise scale diagnostics, and static ReLU health.
+ * sigma noise scale diagnostics, static ReLU health, and NoisyNet-aware epsilon policy status.
  */
 public class OfflineWeightInspector {
     private static final int DEFAULT_HIDDEN_DIM = 64;
@@ -113,7 +113,12 @@ public class OfflineWeightInspector {
             try {
                 double epsCurrent = dis.readDouble();
                 long decaySteps = dis.readLong();
-                System.out.printf("Epsilon Policy State: current=%.4f | decaySteps=%d%n", epsCurrent, decaySteps);
+                if (arch.usesNoisyNets()) {
+                    System.out.printf("Epsilon Policy State: 0.0000 (NoisyNets Active - raw header: %.4f | decaySteps=%d)%n",
+                            epsCurrent, decaySteps);
+                } else {
+                    System.out.printf("Epsilon Policy State: current=%.4f | decaySteps=%d%n", epsCurrent, decaySteps);
+                }
             } catch (EOFException ignored) {
                 // Checkpoint does not contain trailing epsilon fields
             }

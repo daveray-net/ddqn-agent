@@ -16,20 +16,20 @@ import java.util.regex.Pattern;
 /**
  * Zero-dependency HTML/SVG Dashboard Generator for Rainbow IQN + CVaR Calibration & Equity Telemetry.
  *
- * Enforces discrete Prop-Firm Game Boundaries (-$1,000 Bust / +$4,000 Win) when analyzing
- * multi-episode trade ledgers (calibrated_refit_trades.tsv):
- *   - Tracks Games Won (+$4,000), Games Lost (-$1,000), and Pass Rate (%)
- *   - Computes true Per-Game Max Drawdown (bounded by the -$1,000 bust rule)
+ * Enforces Topstep Trailing Drawdown (-$1,000 from active game high-water mark) & +$4,000 Win Boundaries
+ * when analyzing multi-episode trade ledgers (calibrated_refit_trades.tsv):
+ *   - Tracks Games Won (+$4,000 net game PnL), Games Lost (gamePeakPnL - gamePnL >= $1,000), and Pass Rate (%)
+ *   - Computes true Per-Game Trailing Drawdown bounded by the $1,000 trailing drawdown rule
  *   - Renders a 2x2 responsive dashboard fitting above the fold at 100% zoom:
  *       Top-Left:     Stage 1 Walk-Forward Peak-and-Decay Validation Curve (Fold 1, Fold 2, Mean, S*)
- *       Top-Right:    Stage 2 Cumulative Equity & Per-Game Underwater Drawdown Curve
+ *       Top-Right:    Stage 2 Cumulative Equity & Per-Game Trailing Drawdown Curve
  *       Bottom-Left:  Long vs. Short Cumulative PnL Divergence
  *       Bottom-Right: Stage 1 Validation Milestone Equity Curves (Fold 1 & Fold 2)
- *   - Embeds <script id="calibration-telemetry-json" type="application/json"> for blaze-stream React UI.
+ *   - Embeds <script id="calibration-telemetry-json" type="application/json"> for UI consumers.
  */
 public final class CalibrationPlotterUtil {
 
-    private static final double BUST_LIMIT = -1000.0;
+    private static final double TRAILING_DD_LIMIT = 1000.0;
     private static final double WIN_TARGET = 4000.0;
 
     private static final Pattern CALIB_LINE_PATTERN = Pattern.compile(
@@ -215,9 +215,9 @@ public final class CalibrationPlotterUtil {
         double cumPeakPnL = 0.0;
         double rawCumMaxDd = 0.0;
 
-        // Discrete Game (-$1,000 Bust / +$4,000 Win) tracking
+        // Discrete Game tracking aligned with Topstep Trailing Drawdown ($1,000 from HWM) & +$4,000 Target
         double gamePnL = 0.0;
-        double gamePeakPnL = 0.0;
+        double gameHighWaterMark = 0.0;
         double maxPerGameDd = 0.0;
         int gamesWon = 0;
         int gamesLost = 0;
@@ -255,14 +255,14 @@ public final class CalibrationPlotterUtil {
                     rawCumMaxDd = rawDd;
                 }
 
-                // Track within active -$1,000 / +$4,000 game
+                // Track within active game under Topstep trailing drawdown rule
                 gamePnL += pnl;
-                if (gamePnL > gamePeakPnL) {
-                    gamePeakPnL = gamePnL;
+                if (gamePnL > gameHighWaterMark) {
+                    gameHighWaterMark = gamePnL;
                 }
-                double currentGameDd = gamePeakPnL - gamePnL;
-                if (currentGameDd > maxPerGameDd) {
-                    maxPerGameDd = currentGameDd;
+                double trailingDd = gameHighWaterMark - gamePnL;
+                if (trailingDd > maxPerGameDd) {
+                    maxPerGameDd = trailingDd;
                 }
 
                 if (pnl > 0.0) {
@@ -283,21 +283,21 @@ public final class CalibrationPlotterUtil {
                 }
 
                 equity.add(cumPnL);
-                perGameDrawdown.add(-currentGameDd);
+                perGameDrawdown.add(-trailingDd);
                 longEq.add(longCum);
                 shortEq.add(shortCum);
 
-                // Check terminal game boundary (-$1,000 Lost / +$4,000 Won)
-                if (gamePnL <= BUST_LIMIT) {
+                // Reset game immediately when trailing drawdown breaches $1,000 OR +$4,000 target is hit
+                if (trailingDd >= TRAILING_DD_LIMIT) {
                     gamesLost++;
                     gameResetIndices.add(total);
                     gamePnL = 0.0;
-                    gamePeakPnL = 0.0;
+                    gameHighWaterMark = 0.0;
                 } else if (gamePnL >= WIN_TARGET) {
                     gamesWon++;
                     gameResetIndices.add(total);
                     gamePnL = 0.0;
-                    gamePeakPnL = 0.0;
+                    gameHighWaterMark = 0.0;
                 }
             } catch (NumberFormatException ignored) {
                 // Skip malformed row
@@ -855,7 +855,7 @@ public final class CalibrationPlotterUtil {
                       <div class="kpi-sub">Pass Rate: __PASS_RATE__</div>
                     </div>
                     <div class="kpi-card">
-                      <div class="kpi-label">Per-Game Max DD</div>
+                      <div class="kpi-label">Per-Game Trailing DD</div>
                       <div class="kpi-val" style="color:#f87171;">__PER_GAME_DD__</div>
                       <div class="kpi-sub">Raw Cum DD: __RAW_CUM_DD__</div>
                     </div>
@@ -889,10 +889,10 @@ public final class CalibrationPlotterUtil {
                     </div>
 
                     <div class="chart-card">
-                      <div class="chart-title">Stage 2: Multi-Episode Equity &amp; Per-Game Drawdown (-$1k / +$4k)</div>
+                      <div class="chart-title">Stage 2: Multi-Episode Equity &amp; Trailing Drawdown (-$1k / +$4k)</div>
                       <div class="legend">
                         <span><i class="dot" style="background:#4ade80;"></i>Cumulative Multi-Game PnL ($)</span>
-                        <span><i class="dot" style="background:#f87171;"></i>Active Game Drawdown ($)</span>
+                        <span><i class="dot" style="background:#f87171;"></i>Active Game Trailing DD ($)</span>
                       </div>
                       __STAGE2_SVG__
                     </div>

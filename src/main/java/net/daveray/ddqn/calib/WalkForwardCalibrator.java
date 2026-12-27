@@ -171,7 +171,8 @@ public class WalkForwardCalibrator {
         String valLedger = String.format("logs/calib_fold_%d_val_trades.tsv", fold.foldNumber());
         TradingStatsTracker valTracker = new TradingStatsTracker(10_000, propRules, valLedger);
 
-        TrainingStatsTracker foldStats = new TrainingStatsTracker(netConfig.weightsPath(), trainPolicy);
+        TrainingStatsTracker foldStats = new TrainingStatsTracker(
+                netConfig.weightsPath(), trainPolicy, netConfig.architecture());
         env.setStatsTracker(trainTracker);
 
         int nextMilestone = calibConfig.milestoneInterval();
@@ -294,7 +295,7 @@ public class WalkForwardCalibrator {
         AccountRules rules = new AccountRules(slippage, contractMult, profitTarget, maxDrawdown, 0.50, 0.72);
         TradingStatsTracker tradingStats = new TradingStatsTracker(10_000, rules, REFIT_LEDGER_PATH);
         TrainingStatsTracker refitStats = new TrainingStatsTracker(
-                netConfig.weightsPath(), outputWeightsPath, freshPolicy);
+                netConfig.weightsPath(), outputWeightsPath, freshPolicy, netConfig.architecture());
         env.setStatsTracker(tradingStats);
 
         int episode = 0;

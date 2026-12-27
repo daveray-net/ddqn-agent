@@ -80,7 +80,8 @@ public class LiveStreamingEngine {
         // Load prior memory weights if file path exists (LIVE mode locks epsilon to 0.0 and disables noisy layer variance)
         agent.loadWeights(weightsFile);
 
-        TrainingStatsTracker trainingStats = new TrainingStatsTracker(weightsFile, epsilonPolicy);
+        TrainingStatsTracker trainingStats = new TrainingStatsTracker(
+                weightsFile, epsilonPolicy, activeConfig.architecture());
 
         // Register a graceful JVM shutdown hook (read-only inference in LIVE mode; do not overwrite calibrated weights)
         // (read-only inference in LIVE mode; do not overwrite calibrated weights)
