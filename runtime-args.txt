@@ -76,6 +76,10 @@ java -cp target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar \
   logs/calibrated_refit_trades.tsv \
   logs/calibration_report.html
 
+### OfflineWeightInspector
+java -cp target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar \
+  net.daveray.ddqn.util.OfflineWeightInspector \
+  data/walkforward-weights.bin
 
 
 
@@ -161,11 +165,40 @@ java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar \
 
 
 
+#### MODE REFIT (CONTINUOUS LEARNING STRATEGY)
 
+java -jar target/ddqn-agent-0.0.1-SNAPSHOT-jar-with-dependencies.jar \
+  --arch rainbow_iqn \
+  --mode refit \
+  --n-step 6 \
+  --num-quantiles 32 \
+  --cvar-alpha 1.00 \
+  --symbol NQH27.CME \
+  --contracts 1 \
+  --multiplier 2.0 \
+  --timeframe 5 \
+  --stop-loss 25.0 \
+  --take-profit 50.0 \
+  --slippage 0.25 \
+  --profit-target 4000 \
+  --max-drawdown 1000 \
+  --weights data/walkforward-weights.bin \
+  --rolling-days 8 \
+  --recent-days 3 \
+  --shadow-days 2 \
+  --refit-updates 5000 \
+  --lr-scale 0.25 \
+  --auto-promote false \
+  --append-history true  2>&1 | tee -a logs/rainbow_iqn-refit-8d.log
 
+### full re-fit
+  --rolling-days 35 \
+  --recent-days 7 \
+  --shadow-days 5 \
 
-
-
-
+### rollover 8d re-fit
+  --rolling-days 8 \
+  --recent-days 3 \
+  --shadow-days 2 \
 
 
