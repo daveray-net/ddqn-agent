@@ -1,15 +1,15 @@
 services:
   iqn-cvar:
-    container_name: rainbow-agent_1219 
+    container_name: rainbow-agent
     build:
       context: .
       dockerfile: Dockerfile
     user: "1000:1000"
     network_mode: bridge
-    restart: on-failure 
+    restart: on-failure
     #restart: unless-stopped
     stop_grace_period: 60s
-    entrypoint: ["/app/entrypoint.sh"]    
+    entrypoint: ["/app/entrypoint.sh"]
     volumes:
       - .:/app:z
       - ${HOME}/.m2:/var/maven/.m2:z
