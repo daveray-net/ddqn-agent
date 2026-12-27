@@ -12,7 +12,7 @@ import net.daveray.ddqn.stats.TradingStatsTracker.TradeRecord;
 import net.daveray.ddqn.stats.TradingStatsTracker.TradeSide;
 
 /**
- * Upgraded Environment with Intraday Risk Management Here is the updated
+ * Upgraded Environment with Intraday Risk Management & 15:45 / 15:50 ET MOC EOD Flatten.
  * MultiTimeframeMarketEnv class with hardcoded, adjustable point parameters for
  * SL and TP targets tailored for Nasdaq (NQ) futures volatility.
  * Captures entry and exit bar timestamps and delegates all trade accounting, slippage calculations, ledger logging, and account rule evaluations
@@ -23,6 +23,10 @@ import net.daveray.ddqn.stats.TradingStatsTracker.TradeSide;
  * Enforces auto-flattening at 16:10 America/New_York and blocks fresh entries during
  * the 16:05 - 18:00 ET closing / CME maintenance window while keeping Globex training active.
  * Supports deterministic sequential resets, randomized episode start offsets, and bounded WindowSpec views.
+ * Enforces auto-flattening at 15:50 America/New_York and blocks fresh entries during
+ * the 15:45 - 18:00 ET closing / CME maintenance window while keeping Globex training active.
+ * Includes anti-cascade consecutive stop-loss cooldown parity with LiveMarketOrchestrator.
+ * exposing cooldown side and normalized remaining bars directly in the 19-feature observation tensor.
  */
 public class RiskManagedMultiTimeframeMarketEnv {
 
@@ -35,12 +39,12 @@ public class RiskManagedMultiTimeframeMarketEnv {
     public static final int POSITION_SHORT = -1;
 
     private static final ZoneId NY_ZONE = ZoneId.of("America/New_York");
-//    private static final LocalTime EOD_ENTRY_CUTOFF = LocalTime.of(16, 5);
-//    private static final LocalTime EOD_FLATTEN_TIME = LocalTime.of(16, 10);
-//    private static final LocalTime GLOBEX_REOPEN    = LocalTime.of(18, 0);
     private static final LocalTime EOD_ENTRY_CUTOFF = LocalTime.of(15, 45); // Block fresh entries 5m before MOC
     private static final LocalTime EOD_FLATTEN_TIME = LocalTime.of(15, 50); // Flatten prior to 15:50 ET MOC release
     private static final LocalTime GLOBEX_REOPEN    = LocalTime.of(18, 0);  // Resume at 18:00 ET Globex open
+
+    private static final int CONSECUTIVE_LOSS_LIMIT = 2;
+    private static final int CASCADE_COOLDOWN_MACRO_BARS = 6; // 6 x 5m bars = 30 minutes
 
     public static class Bar1M {
         public final String timestamp;
@@ -67,6 +71,11 @@ public class RiskManagedMultiTimeframeMarketEnv {
     private int currentPosition;
     private double entryPrice;
     private String entryTimestamp = "";
+
+    // Anti-cascade consecutive stop-loss cooldown state
+    private int consecutiveLossSide = POSITION_FLAT;
+    private int consecutiveLossCount = 0;
+    private int cooldownMacroBarsRemaining = 0;
 
     // Optional instrumentation reference for performance tracking
     private TradingStatsTracker statsTracker;
@@ -104,7 +113,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
         this.dataStream = dataStream;
         this.contractSymbol = (contractSymbol != null && !contractSymbol.isBlank()) ? contractSymbol : "NQ=F";
         this.lookback5mBars = lookback5mBars;
-        this.stateDim = (lookback5mBars * 4) + 1;
+        // 16 OHLC features (4 x 4) + currentPosition + consecutiveLossSide + normalized cooldownRemaining = 19
+        this.stateDim = (lookback5mBars * 4) + 3;
         this.slippagePoints = slippagePoints;
         this.stopLossPoints = stopLossPoints;
         this.takeProfitPoints = takeProfitPoints;
@@ -139,6 +149,15 @@ public class RiskManagedMultiTimeframeMarketEnv {
         return dataStream[safeIdx].timestamp;
     }
 
+    private void resetEpisodeState() {
+        this.currentPosition = POSITION_FLAT;
+        this.entryPrice = 0.0;
+        this.entryTimestamp = "";
+        this.consecutiveLossSide = POSITION_FLAT;
+        this.consecutiveLossCount = 0;
+        this.cooldownMacroBarsRemaining = 0;
+    }
+
     /**
      * Deterministic reset starting from the earliest valid lookback index.
      */
@@ -147,9 +166,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
         this.activeMaxEpisodeSteps = -1;
         this.episodeStepsTaken = 0;
         this.current1mIdx = (lookback5mBars * 5) - 1;
-        this.currentPosition = POSITION_FLAT;
-        this.entryPrice = 0.0;
-        this.entryTimestamp = "";
+        resetEpisodeState();
         return getObservation();
     }
 
@@ -169,9 +186,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
         }
 
         this.current1mIdx = ThreadLocalRandom.current().nextInt(minStartIdx, maxStartIdx + 1);
-        this.currentPosition = POSITION_FLAT;
-        this.entryPrice = 0.0;
-        this.entryTimestamp = "";
+        resetEpisodeState();
         return getObservation();
     }
 
@@ -188,9 +203,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
         this.activeWindowEndIdx = effectiveEnd;
         this.activeMaxEpisodeSteps = spec.maxEpisode5mSteps();
         this.episodeStepsTaken = 0;
-        this.currentPosition = POSITION_FLAT;
-        this.entryPrice = 0.0;
-        this.entryTimestamp = "";
+        resetEpisodeState();
 
         if (spec.deterministic()) {
             this.current1mIdx = effectiveStart;
@@ -247,6 +260,28 @@ public class RiskManagedMultiTimeframeMarketEnv {
         return netPoints;
     }
 
+    private void updateCascadeCooldownOnClose(int closedPositionSide, double netPnLPoints, ExitReason reason) {
+        if (reason == ExitReason.STOP_LOSS) {
+            if (consecutiveLossSide == closedPositionSide) {
+                consecutiveLossCount++;
+            } else {
+                consecutiveLossSide = closedPositionSide;
+                consecutiveLossCount = 1;
+            }
+            if (consecutiveLossCount >= CONSECUTIVE_LOSS_LIMIT) {
+                cooldownMacroBarsRemaining = CASCADE_COOLDOWN_MACRO_BARS;
+                    String sideLabel = (closedPositionSide == POSITION_LONG) ? "LONG" : "SHORT";
+                    System.out.printf("[RISK COOLDOWN] %d consecutive %s stop-outs -> blocking %s entries for %d macro bars (%d min)%n",
+                            consecutiveLossCount, sideLabel, sideLabel,
+                            CASCADE_COOLDOWN_MACRO_BARS, CASCADE_COOLDOWN_MACRO_BARS * 5);
+            }
+        } else if (netPnLPoints > 0.0 || reason == ExitReason.TAKE_PROFIT) {
+            consecutiveLossSide = POSITION_FLAT;
+            consecutiveLossCount = 0;
+            cooldownMacroBarsRemaining = 0;
+        }
+    }
+
     private LocalTime getNyLocalTime(String rawTimestamp) {
         if (rawTimestamp == null || rawTimestamp.isBlank()) return null;
         try {
@@ -273,9 +308,17 @@ public class RiskManagedMultiTimeframeMarketEnv {
 
     /**
      * Advances the market by 5 minutes while actively tracking 1-minute risk
-     * thresholds, Topstep 4:10 PM ET EOD auto-flatten, and logging trades.
+     * thresholds, 15:50 ET MOC EOD auto-flatten, anti-cascade cooldowns, and trade accounting.
      */
     public StepResult step5M(int action) {
+        if (cooldownMacroBarsRemaining > 0) {
+            cooldownMacroBarsRemaining--;
+            if (cooldownMacroBarsRemaining == 0) {
+                consecutiveLossSide = POSITION_FLAT;
+                consecutiveLossCount = 0;
+            }
+        }
+
         int upperBoundIdx = (activeWindowEndIdx > 0) ? activeWindowEndIdx : dataStream.length;
         Bar1M boundaryBar = dataStream[current1mIdx];
         double startingPrice = boundaryBar.close;
@@ -288,13 +331,19 @@ public class RiskManagedMultiTimeframeMarketEnv {
 
         // --- 1. Evaluate Entry/Exit/Hold Decisions on the 5-Minute Boundary ---
         if (action == ACTION_BUY) {
-            if (currentPosition == POSITION_FLAT && !blockNewEntries) {
-                currentPosition = POSITION_LONG;
-                entryPrice = startingPrice;
-                entryTimestamp = boundaryBar.timestamp;
-                transactionalCost = slippagePoints;
-                System.out.printf("[TRADE OPEN] Opened LONG (%d) at %.2f (Bar Index: %d)%n",
-                        contracts, entryPrice, current1mIdx);
+            boolean longInCooldown = (cooldownMacroBarsRemaining > 0 && consecutiveLossSide == POSITION_LONG);
+            if (currentPosition == POSITION_FLAT) {
+                if (longInCooldown) {
+                        System.out.printf("[COOLDOWN BLOCK] Blocked LONG entry at %.2f (%d macro bars remaining | Bar Index: %d)%n",
+                                startingPrice, cooldownMacroBarsRemaining, current1mIdx);
+                } else if (!blockNewEntries) {
+                    currentPosition = POSITION_LONG;
+                    entryPrice = startingPrice;
+                    entryTimestamp = boundaryBar.timestamp;
+                    transactionalCost = slippagePoints;
+                        System.out.printf("[TRADE OPEN] Opened LONG (%d) at %.2f (Bar Index: %d)%n",
+                                contracts, entryPrice, current1mIdx);
+                }
             } else if (currentPosition == POSITION_SHORT) {
                 TradeRecord trade = new TradeRecord(
                         TradeSide.SHORT,
@@ -307,9 +356,10 @@ public class RiskManagedMultiTimeframeMarketEnv {
                         ExitReason.SIGNAL_FLIP
                 );
                 double netPnL = trade.grossPoints() - (2.0 * slippagePoints);
-                System.out.printf("[TRADE CLOSE] Closed SHORT (%d) at %.2f | Net PnL: %+.2f pts (Exit Signal)%n",
-                        contracts, startingPrice, netPnL);
+                    System.out.printf("[TRADE CLOSE] Closed SHORT (%d) at %.2f | Net PnL: %+.2f pts (Exit Signal)%n",
+                            contracts, startingPrice, netPnL);
 
+                updateCascadeCooldownOnClose(POSITION_SHORT, netPnL, ExitReason.SIGNAL_FLIP);
                 if (statsTracker != null) {
                     gameEnded = statsTracker.recordTrade(trade);
                 }
@@ -319,13 +369,19 @@ public class RiskManagedMultiTimeframeMarketEnv {
                 transactionalCost = slippagePoints;
             }
         } else if (action == ACTION_SELL) {
-            if (currentPosition == POSITION_FLAT && !blockNewEntries) {
-                currentPosition = POSITION_SHORT;
-                entryPrice = startingPrice;
-                entryTimestamp = boundaryBar.timestamp;
-                transactionalCost = slippagePoints;
-                System.out.printf("[TRADE OPEN] Opened SHORT (%d) at %.2f (Bar Index: %d)%n",
-                        contracts, entryPrice, current1mIdx);
+            boolean shortInCooldown = (cooldownMacroBarsRemaining > 0 && consecutiveLossSide == POSITION_SHORT);
+            if (currentPosition == POSITION_FLAT) {
+                if (shortInCooldown) {
+                        System.out.printf("[COOLDOWN BLOCK] Blocked SHORT entry at %.2f (%d macro bars remaining | Bar Index: %d)%n",
+                                startingPrice, cooldownMacroBarsRemaining, current1mIdx);
+                } else if (!blockNewEntries) {
+                    currentPosition = POSITION_SHORT;
+                    entryPrice = startingPrice;
+                    entryTimestamp = boundaryBar.timestamp;
+                    transactionalCost = slippagePoints;
+                        System.out.printf("[TRADE OPEN] Opened SHORT (%d) at %.2f (Bar Index: %d)%n",
+                                contracts, entryPrice, current1mIdx);
+                }
             } else if (currentPosition == POSITION_LONG) {
                 TradeRecord trade = new TradeRecord(
                         TradeSide.LONG,
@@ -341,6 +397,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
                 System.out.printf("[TRADE CLOSE] Closed LONG (%d) at %.2f | Net PnL: %+.2f pts (Signal Flip)%n",
                         contracts, startingPrice, netPnL);
 
+                updateCascadeCooldownOnClose(POSITION_LONG, netPnL, ExitReason.SIGNAL_FLIP);
                 if (statsTracker != null) {
                     gameEnded = statsTracker.recordTrade(trade);
                 }
@@ -358,7 +415,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
             return new StepResult(new double[stateDim], accumulatedReward, true);
         }
 
-        // --- 2. Iterate Minute-by-Minute to Monitor Risk Parameters (SL / TP / 16:10 ET Flatten) ---
+        // --- 2. Iterate Minute-by-Minute to Monitor Risk Parameters (SL / TP / 15:50 ET MOC Flatten) ---
         boolean structuralStopTriggered = false;
 
         for (int i = 0; i < 5; i++) {
@@ -380,9 +437,10 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     );
                     double netPnL = trade.grossPoints() - (2.0 * slippagePoints);
                     accumulatedReward += (executionPrice - prev1mClose) - slippagePoints;
-                    System.out.printf("[EOD FLATTEN] Topstep 4:10 PM ET rule closed LONG (%d) at %.2f | Net PnL: %+.2f pts%n",
+                    System.out.printf("[EOD FLATTEN] 15:50 ET MOC rule closed LONG (%d) at %.2f | Net PnL: %+.2f pts%n",
                             contracts, executionPrice, netPnL);
 
+                    updateCascadeCooldownOnClose(POSITION_LONG, netPnL, ExitReason.EOD_FLATTEN);
                     if (statsTracker != null) {
                         gameEnded = statsTracker.recordTrade(trade);
                     }
@@ -407,6 +465,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     System.out.printf("[STOP LOSS] LONG (%d) stopped out at %.2f | Net PnL: %+.2f pts%n",
                             contracts, executionPrice, netPnL);
 
+                    updateCascadeCooldownOnClose(POSITION_LONG, netPnL, ExitReason.STOP_LOSS);
                     if (statsTracker != null) {
                         gameEnded = statsTracker.recordTrade(trade);
                     }
@@ -431,6 +490,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     System.out.printf("[TAKE PROFIT] LONG (%d) hit target at %.2f | Net PnL: %+.2f pts%n",
                             contracts, executionPrice, netPnL);
 
+                    updateCascadeCooldownOnClose(POSITION_LONG, netPnL, ExitReason.TAKE_PROFIT);
                     if (statsTracker != null) {
                         gameEnded = statsTracker.recordTrade(trade);
                     }
@@ -450,9 +510,10 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     );
                     double netPnL = trade.grossPoints() - (2.0 * slippagePoints);
                     accumulatedReward += (prev1mClose - executionPrice) - slippagePoints;
-                    System.out.printf("[EOD FLATTEN] Topstep 4:10 PM ET rule closed SHORT (%d) at %.2f | Net PnL: %+.2f pts%n",
+                    System.out.printf("[EOD FLATTEN] 15:50 ET MOC rule closed SHORT (%d) at %.2f | Net PnL: %+.2f pts%n",
                             contracts, executionPrice, netPnL);
 
+                    updateCascadeCooldownOnClose(POSITION_SHORT, netPnL, ExitReason.EOD_FLATTEN);
                     if (statsTracker != null) {
                         gameEnded = statsTracker.recordTrade(trade);
                     }
@@ -477,6 +538,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     System.out.printf("[STOP LOSS] SHORT (%d) stopped out at %.2f | Net PnL: %+.2f pts%n",
                             contracts, executionPrice, netPnL);
 
+                    updateCascadeCooldownOnClose(POSITION_SHORT, netPnL, ExitReason.STOP_LOSS);
                     if (statsTracker != null) {
                         gameEnded = statsTracker.recordTrade(trade);
                     }
@@ -501,6 +563,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     System.out.printf("[TAKE PROFIT] SHORT (%d) hit target at %.2f | Net PnL: %+.2f pts%n",
                             contracts, executionPrice, netPnL);
 
+                    updateCascadeCooldownOnClose(POSITION_SHORT, netPnL, ExitReason.TAKE_PROFIT);
                     if (statsTracker != null) {
                         gameEnded = statsTracker.recordTrade(trade);
                     }
@@ -513,17 +576,17 @@ public class RiskManagedMultiTimeframeMarketEnv {
                 }
             }
 
-			// If a stop-loss or take-profit was executed mid-bar, we break early.
-			// The remaining minute slots within this 5m block are forfeited.
-			if (structuralStopTriggered) {
-				// Fast-forward index to the end of this 5-minute block to maintain alignment
-				int remainingMinutes = 4 - i;
-				current1mIdx = Math.min(upperBoundIdx - 1, current1mIdx + remainingMinutes);
-				break;
-			}
-		}
+            // If a stop-loss or take-profit was executed mid-bar, we break early.
+            // The remaining minute slots within this 5m block are forfeited.
+            if (structuralStopTriggered) {
+                // Fast-forward index to the end of this 5-minute block to maintain alignment
+                int remainingMinutes = 4 - i;
+                current1mIdx = Math.min(upperBoundIdx - 1, current1mIdx + remainingMinutes);
+                break;
+            }
+        }
 
-	// Game ends either if data stream ran out OR profit/drawdown bounds were hit
+        // Game ends either if data stream ran out OR profit/drawdown bounds were hit
         episodeStepsTaken++;
         boolean reachedMaxSteps = (activeMaxEpisodeSteps > 0 && episodeStepsTaken >= activeMaxEpisodeSteps);
         boolean done = gameEnded || reachedMaxSteps || (current1mIdx >= upperBoundIdx - 5);
@@ -559,7 +622,12 @@ public class RiskManagedMultiTimeframeMarketEnv {
             obs[obsPtr++] = (close5m - currentBasePrice) / 20.0;
         }
 
-        obs[obsPtr] = (double) currentPosition;
+        double activeCooldownSide = (cooldownMacroBarsRemaining > 0) ? (double) consecutiveLossSide : 0.0;
+        double normalizedCooldownRem = (double) cooldownMacroBarsRemaining / (double) CASCADE_COOLDOWN_MACRO_BARS;
+
+        obs[obsPtr++] = (double) currentPosition;
+        obs[obsPtr++] = activeCooldownSide;
+        obs[obsPtr]   = normalizedCooldownRem;
         return obs;
     }
 

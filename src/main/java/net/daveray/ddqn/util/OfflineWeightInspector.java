@@ -14,7 +14,8 @@ import net.daveray.ddqn.net.RainbowIQNNetwork;
 /**
  * Offline binary checkpoint inspector aligned with DenseLayer, NoisyDenseLayer,
  * SingleStreamQNetwork, DuelingQNetwork, NoisyDuelingQNetwork, and RainbowIQNNetwork binary streams.
- * Reports weight/bias statistics, sigma noise scale diagnostics, and static ReLU health.
+ * Reports inferred input stateDim, network layer topology summary, weight/bias statistics,
+ * sigma noise scale diagnostics, and static ReLU health.
  */
 public class OfflineWeightInspector {
     private static final int DEFAULT_HIDDEN_DIM = 64;
@@ -59,19 +60,26 @@ public class OfflineWeightInspector {
                 System.out.println("Checkpoint Format : Legacy Headerless (SINGLE)");
             }
 
-            System.out.printf("Restored Optimization Counter (t): %d%n%n", globalStep);
-
             int stateDim;
+            String stateDimSource;
             if (args.length > 1 && !args[1].isBlank()) {
                 stateDim = Integer.parseInt(args[1]);
+                stateDimSource = "CLI explicit";
             } else {
                 stateDim = inferStateDim(fileSize, hasMagic, arch, hiddenDim, actionDim);
+                stateDimSource = "inferred from file size";
             }
 
             if (stateDim <= 0) {
                 System.out.printf("Error: Unable to infer valid stateDim from file size (%d bytes). Pass stateDim explicitly.%n", fileSize);
                 return;
             }
+
+            System.out.printf("Checkpoint File Size             : %,d bytes (%.2f KB)%n", fileSize, fileSize / 1024.0);
+            System.out.printf("Restored Optimization Counter (t): %d%n", globalStep);
+            System.out.printf("Input State Dimension (stateDim) : %d (%s)%n", stateDim, stateDimSource);
+            printTopologySummary(arch, stateDim, hiddenDim, actionDim);
+            System.out.println();
 
             if (arch == NetworkArchitecture.RAINBOW_IQN) {
                 int streamDim = Math.max(16, hiddenDim / 2);
@@ -111,6 +119,59 @@ public class OfflineWeightInspector {
             }
         } catch (IOException e) {
             System.out.println("End of stream reached or file format corrupted: " + e.getMessage());
+        }
+    }
+
+    private static void printTopologySummary(NetworkArchitecture arch, int stateDim, int hiddenDim, int actionDim) {
+        int streamDim = Math.max(16, hiddenDim / 2);
+        System.out.println("Network Layer Structure          :");
+        if (arch == NetworkArchitecture.RAINBOW_IQN) {
+            int totalParams = (stateDim * hiddenDim + hiddenDim)
+                    + (RainbowIQNNetwork.COSINE_EMBEDDING_DIM * hiddenDim + hiddenDim)
+                    + 2 * (hiddenDim * streamDim + streamDim)
+                    + 2 * (streamDim * 1 + 1)
+                    + 2 * (hiddenDim * streamDim + streamDim)
+                    + 2 * (streamDim * actionDim + actionDim);
+            System.out.printf("  [1] sharedFc1   : Dense [%d -> %d] + ReLU%n", stateDim, hiddenDim);
+            System.out.printf("  [2] cosineEmbed : Dense [%d -> %d] + ReLU (Hadamard Fusion)%n",
+                    RainbowIQNNetwork.COSINE_EMBEDDING_DIM, hiddenDim);
+            System.out.printf("  [3] valueFc     : NoisyDense [%d -> %d] + ReLU%n", hiddenDim, streamDim);
+            System.out.printf("  [4] valueOut    : NoisyDense [%d -> 1] (Linear V(s; tau))%n", streamDim);
+            System.out.printf("  [5] advFc       : NoisyDense [%d -> %d] + ReLU%n", hiddenDim, streamDim);
+            System.out.printf("  [6] advOut      : NoisyDense [%d -> %d] (Linear A(s, a; tau))%n", streamDim, actionDim);
+            System.out.printf("  Total Trainable Scalars (incl. Noisy mu/sigma): %,d%n", totalParams);
+        } else if (arch == NetworkArchitecture.NOISY_DUELING) {
+            int totalParams = (stateDim * hiddenDim + hiddenDim)
+                    + 2 * (hiddenDim * streamDim + streamDim)
+                    + 2 * (streamDim * 1 + 1)
+                    + 2 * (hiddenDim * streamDim + streamDim)
+                    + 2 * (streamDim * actionDim + actionDim);
+            System.out.printf("  [1] sharedFc1   : Dense [%d -> %d] + ReLU%n", stateDim, hiddenDim);
+            System.out.printf("  [2] valueFc     : NoisyDense [%d -> %d] + ReLU%n", hiddenDim, streamDim);
+            System.out.printf("  [3] valueOut    : NoisyDense [%d -> 1] (Linear V(s))%n", streamDim);
+            System.out.printf("  [4] advFc       : NoisyDense [%d -> %d] + ReLU%n", hiddenDim, streamDim);
+            System.out.printf("  [5] advOut      : NoisyDense [%d -> %d] (Linear A(s, a))%n", streamDim, actionDim);
+            System.out.printf("  Total Trainable Scalars (incl. Noisy mu/sigma): %,d%n", totalParams);
+        } else if (arch == NetworkArchitecture.DUELING) {
+            int totalParams = (stateDim * hiddenDim + hiddenDim)
+                    + (hiddenDim * streamDim + streamDim)
+                    + (streamDim * 1 + 1)
+                    + (hiddenDim * streamDim + streamDim)
+                    + (streamDim * actionDim + actionDim);
+            System.out.printf("  [1] sharedFc1   : Dense [%d -> %d] + ReLU%n", stateDim, hiddenDim);
+            System.out.printf("  [2] valueFc     : Dense [%d -> %d] + ReLU%n", hiddenDim, streamDim);
+            System.out.printf("  [3] valueOut    : Dense [%d -> 1] (Linear V(s))%n", streamDim);
+            System.out.printf("  [4] advFc       : Dense [%d -> %d] + ReLU%n", hiddenDim, streamDim);
+            System.out.printf("  [5] advOut      : Dense [%d -> %d] (Linear A(s, a))%n", streamDim, actionDim);
+            System.out.printf("  Total Trainable Scalars: %,d%n", totalParams);
+        } else {
+            int totalParams = (stateDim * hiddenDim + hiddenDim)
+                    + (hiddenDim * hiddenDim + hiddenDim)
+                    + (hiddenDim * actionDim + actionDim);
+            System.out.printf("  [1] fc1         : Dense [%d -> %d] + ReLU%n", stateDim, hiddenDim);
+            System.out.printf("  [2] fc2         : Dense [%d -> %d] + ReLU%n", hiddenDim, hiddenDim);
+            System.out.printf("  [3] out         : Dense [%d -> %d] (Linear Q(s, a))%n", hiddenDim, actionDim);
+            System.out.printf("  Total Trainable Scalars: %,d%n", totalParams);
         }
     }
 
@@ -293,11 +354,11 @@ public class OfflineWeightInspector {
                 layerName, inputs, outputs, followedByRelu ? " + ReLU" : " (Linear)");
         System.out.printf("  -> Mu Weights : Min: %.4f | Max: %.4f | Avg: %.4f | StdDev: %.4f%n",
                 minWeight, maxWeight, avgWeight, stdWeight);
-        System.out.printf("  -> Sig Weights: Min: %.4f | Max: %.4f | Mean|σ|: %.4f%n",
+        System.out.printf("  -> Sig Weights: Min: %.4f | Max: %.4f | Mean|sigma|: %.4f%n",
                 minSigmaW, maxSigmaW, meanAbsSigmaW);
         System.out.printf("  -> Mu Biases  : Min: %.4f | Max: %.4f | Avg: %.4f%n",
                 minBias, maxBias, avgBias);
-        System.out.printf("  -> Sig Biases : Min: %.4f | Max: %.4f | Mean|σ|: %.4f%n",
+        System.out.printf("  -> Sig Biases : Min: %.4f | Max: %.4f | Mean|sigma|: %.4f%n",
                 minSigmaB, maxSigmaB, meanAbsSigmaB);
 
         if (followedByRelu) {

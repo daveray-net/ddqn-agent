@@ -130,6 +130,10 @@ public class HistoricalBacktestHarness {
             env.flattenOpenPosition();
             agent.flushEpisode();
 
+            String endCandleTs = env.getCurrentBarTimestamp();
+            tradingStats.updateLastCandleTimestamp(endCandleTs);
+            trainingStats.updateLastCandleTimestamp(endCandleTs);
+
             // Capture reconciled snapshot and record episode telemetry
             PerformanceSnapshot finSnapshot = tradingStats.snapshot();
             EpisodeMetrics epMetrics = trainingStats.recordEpisode(ep, decisionsExecuted, finSnapshot);
@@ -217,6 +221,10 @@ public class HistoricalBacktestHarness {
             }
 
             env.flattenOpenPosition();
+
+            String endCandleTs = env.getCurrentBarTimestamp();
+            tradingStats.updateLastCandleTimestamp(endCandleTs);
+            evalStats.updateLastCandleTimestamp(endCandleTs);
 
             PerformanceSnapshot snap = tradingStats.snapshot();
             EpisodeMetrics epMetrics = evalStats.recordEpisode(ep, decisionsExecuted, snap);

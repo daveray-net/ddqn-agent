@@ -26,10 +26,11 @@ import net.daveray.ddqn.util.TimeUtil;
  * EpsilonPolicy enforcement.
  * Tunable Polling Loop Engine with unified financial ledger, RL telemetry tracking,
  * strict deterministic LIVE mode enforcement (Epsilon=0.0, NoisyNets evalMode=true,
- * CVaR risk-sensitive quantile inference), and pluggable NetworkConfig support.
+ * CVaR risk-sensitive quantile inference), strict single-evaluation per completed 1-minute bar,
+ * and pluggable NetworkConfig support.
  */
 public class LiveStreamingEngine {
-	static final String tradeLedgerPath = "logs/live_trades.tsv";
+    static final String tradeLedgerPath = "logs/live_trades.tsv";
 
     public static void startEngine(LiveMarketFeed feed, String symbol, int minutesPerMacroBar,
             int pollingIntervalSeconds, double slippage, double stopLoss, double takeProfit, double contractMult,
@@ -76,16 +77,15 @@ public class LiveStreamingEngine {
         feed.setStatsTracker(tradingStats);
 
         String weightsFile = activeConfig.weightsPath();
-	// Load prior memory weights if file path exists (LIVE mode locks epsilon to 0.0 and disables noisy layer variance)
+        // Load prior memory weights if file path exists (LIVE mode locks epsilon to 0.0 and disables noisy layer variance)
         agent.loadWeights(weightsFile);
 
         TrainingStatsTracker trainingStats = new TrainingStatsTracker(weightsFile, epsilonPolicy);
 
-	// Register a graceful JVM shutdown hook to auto-save weights on exit
+        // Register a graceful JVM shutdown hook (read-only inference in LIVE mode; do not overwrite calibrated weights)
+        // (read-only inference in LIVE mode; do not overwrite calibrated weights)
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            System.out.println("\n[SHUTDOWN] Intercepted termination signal. Flushing buffers and saving network state...");
-            agent.flushEpisode();
-            agent.saveWeights(weightsFile);
+            System.out.println("\n[SHUTDOWN] Intercepted termination signal. Printing final live session reports...");
             tradingStats.printSummary();
             trainingStats.printLifecycleReport();
         }));
@@ -104,6 +104,8 @@ public class LiveStreamingEngine {
                 if (lastProcessedMinute == null || barMinute.isAfter(lastProcessedMinute)) {
                     orchestrator.processIncomingMinuteBar(bar);
                     lastProcessedMinute = barMinute;
+                    tradingStats.updateLastCandleTimestamp(bar.timestamp);
+                    trainingStats.updateLastCandleTimestamp(bar.timestamp);
                 }
             }
         } catch (Exception e) {
@@ -119,65 +121,72 @@ public class LiveStreamingEngine {
         while (!Thread.currentThread().isInterrupted()) {
             long startTime = System.currentTimeMillis();
 
-            try {			
-			// 1. Fetch data from the selected interface adapter
-			Bar1M freshBar = feed.pollLatestMinuteBar(symbol);
-			
+            try {
+                // 1. Fetch data from the selected interface adapter
+                Bar1M freshBar = feed.pollLatestMinuteBar(symbol);
 
-			// Capture position before bar evaluation so we know which side to flatten on liquidation
-			if (freshBar != null && freshBar.timestamp != null) {
-				Instant freshMinute = TimeUtil.parseMinuteBucket(freshBar.timestamp);
+                if (freshBar != null && freshBar.timestamp != null) {
+                    Instant freshMinute = TimeUtil.parseMinuteBucket(freshBar.timestamp);
 
-				// Only advance strategy state once per newly completed 1-minute bar
-				if (lastProcessedMinute == null || freshMinute.isAfter(lastProcessedMinute)) {
-					lastProcessedMinute = freshMinute;
-				}
+                    // Strictly advance strategy state ONCE per newly completed 1-minute bar.
+                    // Prevents intra-minute duplicate entries, premature signal flips, and closed-market report spam.
+                    if (lastProcessedMinute != null && !freshMinute.isAfter(lastProcessedMinute)) {
+                        sleepRemaining(startTime, pollSeconds);
+                        continue;
+                    }
+                    lastProcessedMinute = freshMinute;
+                    tradingStats.updateLastCandleTimestamp(freshBar.timestamp);
+                    trainingStats.updateLastCandleTimestamp(freshBar.timestamp);
 
-				int posBeforeBar = orchestrator.getCurrentPosition();
-				// 2. Run real-time bracket monitoring
-				boolean isLiquidated = orchestrator.processIncomingMinuteBar(freshBar);
-				if (isLiquidated) {
-					String accountId = System.getenv("ACCOUNT_ID");
-					int closingOrderSide = (posBeforeBar == LiveMarketOrchestrator.POSITION_LONG) ? 1 : 0;
-					// Order execution route
-					feed.executeMarketOrder(accountId, symbol, closingOrderSide, positionSize);
-				}
+                    // Capture position before bar evaluation so we know which side to flatten on liquidation
+                    int posBeforeBar = orchestrator.getCurrentPosition();
 
-				if (!orchestrator.hasMinimumWarmup()) {
-					System.out.printf("[WARMUP] Accumulating 1m bars (%d/%d) before evaluating policy...%n",
-							orchestrator.getCachedBarCount(), orchestrator.getRequiredWarmupBars());
-					sleepRemaining(startTime, pollSeconds);
-					continue;
-				}
+                    // 2. Run real-time bracket monitoring
+                    boolean isLiquidated = orchestrator.processIncomingMinuteBar(freshBar);
+                    if (isLiquidated) {
+                        String accountId = System.getenv("ACCOUNT_ID");
+                        int closingOrderSide = (posBeforeBar == LiveMarketOrchestrator.POSITION_LONG) ? 1 : 0;
+                        feed.executeMarketOrder(accountId, symbol, closingOrderSide, positionSize);
+                    }
 
-				if (TimeUtil.isMacroBoundary(freshBar.timestamp, macroBars)) {
-					double[] state = orchestrator.getLiveObservation();
-					int action = agent.selectAction(state);
+                    if (!orchestrator.hasMinimumWarmup()) {
+                        System.out.printf("[WARMUP] Accumulating 1m bars (%d/%d) before evaluating policy...%n",
+                                orchestrator.getCachedBarCount(), orchestrator.getRequiredWarmupBars());
+                        sleepRemaining(startTime, pollSeconds);
+                        continue;
+                    }
 
-					String accountId = System.getenv("ACCOUNT_ID");
-					boolean orderTriggered = orchestrator.executeLiveAction(action, freshBar.close);
+                    if (TimeUtil.isMacroBoundary(freshBar.timestamp, macroBars)) {
+                        // Advance cooldown state prior to observation build to match step5M() ordering
+                        orchestrator.onMacroBoundaryTick();
 
-					// Map agent outputs directly back to real exchange orders
-					if (orderTriggered) {
-						if (action == LiveMarketOrchestrator.ACTION_BUY) {
-							feed.executeMarketOrder(accountId, symbol, 0, positionSize);
-						} else if (action == LiveMarketOrchestrator.ACTION_SELL) {
-							feed.executeMarketOrder(accountId, symbol, 1, positionSize);
-						}
-					}
-					// Simple, non-blocking check to periodically save weights to disk
-					completedMacroBars++;
-					if (completedMacroBars % 20 == 0) {
-						agent.saveWeights(weightsFile);
-						tradingStats.printSummary();
-					}
-				}
-			}
+                        double[] state = orchestrator.getLiveObservation();
+                        int action = agent.selectAction(state);
+
+                        String accountId = System.getenv("ACCOUNT_ID");
+                        boolean orderTriggered = orchestrator.executeLiveAction(action, freshBar.close);
+
+                        // Map agent outputs directly back to real exchange orders
+                        if (orderTriggered) {
+                            if (action == LiveMarketOrchestrator.ACTION_BUY) {
+                                feed.executeMarketOrder(accountId, symbol, 0, positionSize);
+                            } else if (action == LiveMarketOrchestrator.ACTION_SELL) {
+                                feed.executeMarketOrder(accountId, symbol, 1, positionSize);
+                            }
+                        }
+
+                        // Print periodic performance telemetry every 20 completed active macro bars (100m on 5m bars)
+                        completedMacroBars++;
+                        if (completedMacroBars % 20 == 0) {
+                            tradingStats.printSummary();
+                        }
+                    }
+                }
             } catch (InterruptedException ie) {
-            	Thread.currentThread().interrupt();
-            	break;
+                Thread.currentThread().interrupt();
+                break;
             } catch (Exception e) {
-            	System.err.printf("[LOOP WARN] Transient feed/cycle error (retrying next poll): %s%n", e.getMessage());
+                System.err.printf("[LOOP WARN] Transient feed/cycle error (retrying next poll): %s%n", e.getMessage());
             }
 
             sleepRemaining(startTime, pollSeconds);

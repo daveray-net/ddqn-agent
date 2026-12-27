@@ -227,6 +227,9 @@ public class WalkForwardCalibrator {
 
             env.flattenOpenPosition();
             agent.flushEpisode();
+            String endCandleTs = env.getCurrentBarTimestamp();
+            trainTracker.updateLastCandleTimestamp(endCandleTs);
+            foldStats.updateLastCandleTimestamp(endCandleTs);
             foldStats.recordEpisode(episode, stepsExecuted, trainTracker.snapshot());
         }
 
@@ -260,6 +263,7 @@ public class WalkForwardCalibrator {
                 done = step.done;
             }
             valEnv.flattenOpenPosition();
+            valTracker.updateLastCandleTimestamp(valEnv.getCurrentBarTimestamp());
         } finally {
             agent.getOnlineNetwork().setEvalMode(false);
         }
@@ -333,10 +337,22 @@ public class WalkForwardCalibrator {
             env.flattenOpenPosition();
             productionAgent.flushEpisode();
 
+            String endCandleTs = env.getCurrentBarTimestamp();
+            tradingStats.updateLastCandleTimestamp(endCandleTs);
+            refitStats.updateLastCandleTimestamp(endCandleTs);
+
             PerformanceSnapshot snap = tradingStats.snapshot();
             EpisodeMetrics epMetrics = refitStats.recordEpisode(episode, stepsExecuted, snap);
             refitStats.printEpisodeBanner(epMetrics);
             refitStats.printRollingSummaryIfDue(episode);
+        }
+
+        // Anchor final Stage 2 refit report to the upper boundary candle of the dataset window
+        int finalBarIdx = Math.min(masterBars.length - 1, Math.max(0, fullWindow.end1mIdx() - 1));
+        if (masterBars.length > 0 && masterBars[finalBarIdx] != null) {
+            String datasetEndTs = masterBars[finalBarIdx].timestamp;
+            tradingStats.updateLastCandleTimestamp(datasetEndTs);
+            refitStats.updateLastCandleTimestamp(datasetEndTs);
         }
 
         ModelCheckpointUtil.saveWeightsSafely(productionAgent, outputWeightsPath);

@@ -17,6 +17,8 @@ import net.daveray.ddqn.util.TimeUtil;
  * and writes a detailed New York time-stamped trade ledger file with fill-adjusted prices.
  * Starts the account with an initial capital buffer equal to maxDrawdownDollars ($1,000),
  * lets profitable trades grow the buffer, liquidates at $0.00, and wins at startingBalance + profitTarget.
+ * Tracks the latest processed market candle timestamp so Strategy Performance Reports
+ * always display the exact data boundary they represent.
  */
 public class TradingStatsTracker {
 
@@ -149,6 +151,8 @@ public class TradingStatsTracker {
     private boolean profitTargetHit = false;
     private boolean drawdownBreached = false;
 
+    private String lastCandleTimestamp = "";
+
     public TradingStatsTracker(int maxTrades, AccountRules rules) {
         this(maxTrades, rules, null);
     }
@@ -172,6 +176,16 @@ public class TradingStatsTracker {
         return ledgerFilePath;
     }
 
+    public void updateLastCandleTimestamp(String timestamp) {
+        if (timestamp != null && !timestamp.isBlank()) {
+            this.lastCandleTimestamp = timestamp;
+        }
+    }
+
+    public String getLastCandleTimestamp() {
+        return this.lastCandleTimestamp;
+    }
+
     // =========================================================================
     //   Isolated Tracking & Ledger Logging Operations
     // =========================================================================
@@ -184,6 +198,10 @@ public class TradingStatsTracker {
      * @return true if an evaluation boundary (Profit Target or $0.00 Account Depletion) was reached.
      */
     public boolean recordTrade(TradeRecord trade) {
+        if (trade.exitTimestamp() != null && !trade.exitTimestamp().isBlank()) {
+            this.lastCandleTimestamp = trade.exitTimestamp();
+        }
+
         double netPoints = calculateNetPoints(trade);
         double totalCommissions = -Math.abs(rules.commissionPerContractRoundTrip() * trade.size());
         double totalFees = -Math.abs(rules.feePerContractRoundTrip() * trade.size());
@@ -401,10 +419,14 @@ public class TradingStatsTracker {
 
     public void printSummary() {
         PerformanceSnapshot snap = snapshot();
+        String candleLabel = (lastCandleTimestamp != null && !lastCandleTimestamp.isBlank())
+                ? lastCandleTimestamp
+                : "N/A";
 
         System.out.println("\n========================================================");
         System.out.println("               STRATEGY PERFORMANCE REPORT              ");
         System.out.println("========================================================");
+        System.out.printf("Data Candle Timestamp : %s%n", candleLabel);
         System.out.printf("Total Trades Executed : %d%n", snap.totalTrades());
         System.out.printf("Net Cumulative PnL    : %+.2f points ($%+.2f)%n", snap.netPoints(), snap.netDollars());
         System.out.printf("Account Balance       : $%.2f (Start: $%.2f)%n", snap.accountBalanceDollars(), startingBalanceDollars);
@@ -433,6 +455,7 @@ public class TradingStatsTracker {
         totalGrossLossPoints = 0.0;
         profitTargetHit = false;
         drawdownBreached = false;
+        lastCandleTimestamp = "";
         Arrays.fill(pnlHistory, 0.0);
     }
 }

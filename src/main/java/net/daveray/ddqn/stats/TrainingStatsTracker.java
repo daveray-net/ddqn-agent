@@ -3,7 +3,6 @@ package net.daveray.ddqn.stats;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -16,7 +15,7 @@ import net.daveray.ddqn.net.NetworkArchitecture;
  * Isolated Reinforcement Learning & Neural Network training/evaluation telemetry tracker.
  * Tracks episode outcomes, optimization curves, rolling window summaries, checkpoint health,
  * Top-K Sharpe x ProfitFactor checkpoint promotion, epsilon exploration decay, walk-forward
- * calibration peak-and-decay curves, and read-only evaluation aggregates.
+ * calibration peak-and-decay curves, read-only evaluation aggregates, and latest data candle timestamp.
  */
 public class TrainingStatsTracker {
 
@@ -87,6 +86,7 @@ public class TrainingStatsTracker {
 
     private int sessionWins = 0;
     private int sessionLosses = 0;
+    private String lastCandleTimestamp = "";
 
     // Best-checkpoint qualification state (moved out of HistoricalBacktestHarness)
     private double bestEpisodeDollars = 0.0;
@@ -118,10 +118,16 @@ public class TrainingStatsTracker {
         this.initialPolicyState = epsilonPolicy.describeState();
     }
 
-    /**
-     * Records a completed episode using the realized financial snapshot from TradingStatsTracker,
-     * updates rolling window accumulators, and tracks evaluation aggregates.
-     */
+    public void updateLastCandleTimestamp(String timestamp) {
+        if (timestamp != null && !timestamp.isBlank()) {
+            this.lastCandleTimestamp = timestamp;
+        }
+    }
+
+    public String getLastCandleTimestamp() {
+        return this.lastCandleTimestamp;
+    }
+
     public EpisodeMetrics recordEpisode(int episodeNumber, int stepsExecuted,
                                         TradingStatsTracker.PerformanceSnapshot financialSnapshot) {
         if (financialSnapshot.profitTargetHit()) {
@@ -483,6 +489,9 @@ public class TrainingStatsTracker {
      */
     public void printLifecycleReport() {
         double latestEpsilon = epsilonPolicy.current();
+        String candleLabel = (lastCandleTimestamp != null && !lastCandleTimestamp.isBlank())
+                ? lastCandleTimestamp
+                : "N/A";
 
         File file = new File(weightsFilePath);
         double fileSizeKB = file.exists() ? (double) file.length() / 1024.0 : 0.0;
@@ -500,6 +509,7 @@ public class TrainingStatsTracker {
         System.out.println("========================================================");
         System.out.println("            DDQN LIFECYCLE VERIFICATION REPORT          ");
         System.out.println("========================================================");
+        System.out.printf("• Data Candle Timestamp  : %s%n", candleLabel);
         System.out.printf("• Checkpoint Target Path : %s%n", weightsFilePath);
         System.out.printf("• Checkpoint Status      : %s%n", file.exists() ? "ACTIVE (Verified on disk)" : "MISSING");
         System.out.printf("• Serialized File Size   : %.2f KB%n", fileSizeKB);

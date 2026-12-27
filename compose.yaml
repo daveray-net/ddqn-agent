@@ -1,6 +1,6 @@
 services:
   iqn-cvar:
-    container_name: rainbow-agent
+    container_name: rainbow-agent-2xslr 
     build:
       context: .
       dockerfile: Dockerfile
