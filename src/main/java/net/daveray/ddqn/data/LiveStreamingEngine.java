@@ -4,6 +4,8 @@ import java.time.Instant;
 import java.util.List;
 
 import net.daveray.ddqn.agent.DDQNAgent;
+import net.daveray.ddqn.chart.ChartSet;
+import net.daveray.ddqn.env.BracketConfig;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv.Bar1M;
 import net.daveray.ddqn.eps.EpsilonPolicy;
 import net.daveray.ddqn.eps.EpsilonPolicy.RunMode;
@@ -25,9 +27,8 @@ import net.daveray.ddqn.util.TimeUtil;
  * unified financial ledger, RL telemetry tracking, and strict greedy LIVE mode
  * EpsilonPolicy enforcement.
  * Tunable Polling Loop Engine with unified financial ledger, RL telemetry tracking,
- * strict deterministic LIVE mode enforcement (Epsilon=0.0, NoisyNets evalMode=true,
- * CVaR risk-sensitive quantile inference), strict single-evaluation per completed 1-minute bar,
- * and pluggable NetworkConfig support.
+ * strict deterministic LIVE mode enforcement, multi-timeframe ChartSet synchronization,
+ * and hybrid Fixed/ATR BracketConfig support.
  */
 public class LiveStreamingEngine {
     static final String tradeLedgerPath = "logs/live_trades.tsv";
@@ -35,37 +36,49 @@ public class LiveStreamingEngine {
     public static void startEngine(LiveMarketFeed feed, String symbol, int minutesPerMacroBar,
             int pollingIntervalSeconds, double slippage, double stopLoss, double takeProfit, double contractMult,
             double profitTarget, double maxDrawdown) throws Exception {
-        startEngine(feed, symbol, minutesPerMacroBar, pollingIntervalSeconds, slippage, stopLoss, takeProfit,
+        startEngine(feed, symbol, minutesPerMacroBar, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                pollingIntervalSeconds, slippage, BracketConfig.fixed(stopLoss, takeProfit),
                 contractMult, profitTarget, maxDrawdown, 1, NetworkConfig.singleDefault());
     }
 
     public static void startEngine(LiveMarketFeed feed, String symbol, int minutesPerMacroBar,
             int pollingIntervalSeconds, double slippage, double stopLoss, double takeProfit, double contractMult,
             double profitTarget, double maxDrawdown, int contracts) throws Exception {
-        startEngine(feed, symbol, minutesPerMacroBar, pollingIntervalSeconds, slippage, stopLoss, takeProfit,
+        startEngine(feed, symbol, minutesPerMacroBar, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                pollingIntervalSeconds, slippage, BracketConfig.fixed(stopLoss, takeProfit),
                 contractMult, profitTarget, maxDrawdown, contracts, NetworkConfig.singleDefault());
     }
 
     public static void startEngine(LiveMarketFeed feed, String symbol, int minutesPerMacroBar,
             int pollingIntervalSeconds, double slippage, double stopLoss, double takeProfit, double contractMult,
             double profitTarget, double maxDrawdown, int contracts, NetworkConfig netConfig) throws Exception {
+        startEngine(feed, symbol, minutesPerMacroBar, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                pollingIntervalSeconds, slippage, BracketConfig.fixed(stopLoss, takeProfit),
+                contractMult, profitTarget, maxDrawdown, contracts, netConfig);
+    }
+
+    public static void startEngine(LiveMarketFeed feed, String symbol, int minutesPerMacroBar,
+            int lookback5mBars, int lookback30mBars, int pollingIntervalSeconds,
+            double slippage, BracketConfig bracketConfig, double contractMult,
+            double profitTarget, double maxDrawdown, int contracts, NetworkConfig netConfig) throws Exception {
 
         NetworkConfig activeConfig = (netConfig != null) ? netConfig : NetworkConfig.singleDefault();
+        BracketConfig activeBrackets = (bracketConfig != null) ? bracketConfig : BracketConfig.defaults();
         int positionSize = Math.max(1, contracts);
         int macroBars = Math.max(1, minutesPerMacroBar);
         int pollSeconds = Math.max(1, pollingIntervalSeconds);
 
-        System.out.printf("[ENGINE] Starting Live Streaming Engine for %s (Arch: %s, N-Step: %d, Quantiles: %d, CVaR: %.2f, Weights: %s, Macro Bar: %dm, Poll: %ds, Contracts: %d)%n",
-                symbol, activeConfig.architecture(), activeConfig.nStep(), activeConfig.numQuantiles(),
-                activeConfig.cvarAlpha(), activeConfig.weightsPath(), macroBars, pollSeconds, positionSize);
-        System.out.printf("[CONFIG] Risk Rules -> SL: %.1f pts | TP: %.1f pts | Slip: %.2f pts%n", stopLoss, takeProfit,
-                slippage);
+        LiveMarketOrchestrator orchestrator = new LiveMarketOrchestrator(
+                symbol, lookback5mBars, lookback30mBars, macroBars,
+                slippage, activeBrackets, contractMult, profitTarget, maxDrawdown, positionSize);
+
+        System.out.printf("[ENGINE] Starting Live Streaming Engine for %s (Arch: %s, StateDim: %d, N-Step: %d, Quantiles: %d, CVaR: %.2f, Weights: %s, Macro Bar: %dm, Poll: %ds, Contracts: %d)%n",
+                symbol, activeConfig.architecture(), orchestrator.getStateDim(), activeConfig.nStep(),
+                activeConfig.numQuantiles(), activeConfig.cvarAlpha(), activeConfig.weightsPath(),
+                macroBars, pollSeconds, positionSize);
+        System.out.printf("[CONFIG] Risk Rules -> %s | Slip: %.2f pts%n", activeBrackets.describe(), slippage);
         System.out.printf("[CONFIG] Prop Rules -> Target: $%.0f | Max DD: $%.0f | Multiplier: %.1f | Size: %d%n",
                 profitTarget, maxDrawdown, contractMult, positionSize);
-
-        int lookbackCount = 4;
-        LiveMarketOrchestrator orchestrator = new LiveMarketOrchestrator(symbol, lookbackCount, macroBars, slippage,
-                stopLoss, takeProfit, contractMult, profitTarget, maxDrawdown, positionSize);
 
         EpsilonPolicy epsilonPolicy = EpsilonPolicy.forMode(RunMode.LIVE);
         DDQNAgent agent = new DDQNAgent(orchestrator.getStateDim(), 3, epsilonPolicy, activeConfig);
@@ -91,11 +104,12 @@ public class LiveStreamingEngine {
             trainingStats.printLifecycleReport();
         }));
 
-        // Pre-warm the environment lookback windows with historical data
-        System.out.println("[PRE-WARM] Fetching historical initialization bars...");
+        // Pre-warm ChartSet (5m, 30m Bollinger Bands, Daily session) with historical 1m bars
+        int warmupMinutesNeeded = Math.max(orchestrator.getRequiredWarmupBars() + 120, 1440);
+        System.out.printf("[PRE-WARM] Fetching up to %d historical 1m initialization bars...%n", warmupMinutesNeeded);
         Instant lastProcessedMinute = null;
         try {
-            List<Bar1M> historicalSetup = feed.fetchHistoricalLookback(symbol, lookbackCount * macroBars);
+            List<Bar1M> historicalSetup = feed.fetchHistoricalLookback(symbol, warmupMinutesNeeded);
 
             for (Bar1M bar : historicalSetup) {
                 if (bar == null || bar.timestamp == null) {
@@ -113,8 +127,12 @@ public class LiveStreamingEngine {
             System.err.println("[PRE-WARM WARN] Initial lookback fetch incomplete (" + e.getMessage() + "). Will warm up from live stream.");
         }
 
-        System.out.printf("[PRE-WARM] Loaded %d/%d warmup 1m bars (Latest: %s).%n", orchestrator.getCachedBarCount(),
-                orchestrator.getRequiredWarmupBars(), lastProcessedMinute);
+        System.out.printf("[PRE-WARM] ChartSet Status -> 1m: %d bars | 5m: %d/%d | 30m: %d/%d | Daily: %d sessions (Latest: %s)%n",
+                orchestrator.getCachedBarCount(),
+                orchestrator.getChartSet().chart5m().size(), orchestrator.getChartSet().getLookback5mBars(),
+                orchestrator.getChartSet().chart30m().size(), orchestrator.getChartSet().getLookback30mBars(),
+                orchestrator.getChartSet().chartDaily().size(),
+                lastProcessedMinute);
         System.out.println("[LIVE] Active Strategy Loop Engaged.");
 
         int completedMacroBars = 0;
@@ -151,8 +169,9 @@ public class LiveStreamingEngine {
                     }
 
                     if (!orchestrator.hasMinimumWarmup()) {
-                        System.out.printf("[WARMUP] Accumulating 1m bars (%d/%d) before evaluating policy...%n",
-                                orchestrator.getCachedBarCount(), orchestrator.getRequiredWarmupBars());
+                        System.out.printf("[WARMUP] Accumulating bars (5m: %d/%d, 30m: %d/%d) before evaluating policy...%n",
+                                orchestrator.getChartSet().chart5m().size(), orchestrator.getChartSet().getLookback5mBars(),
+                                orchestrator.getChartSet().chart30m().size(), orchestrator.getChartSet().getLookback30mBars());
                         sleepRemaining(startTime, pollSeconds);
                         continue;
                     }

@@ -12,30 +12,33 @@ import java.util.Arrays;
 import java.util.List;
 
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv.Bar1M;
+import net.daveray.ddqn.indi.IndicatorManager;
 import net.daveray.ddqn.stats.TradingStatsTracker;
+import net.daveray.ddqn.util.CandleHelper;
 import net.daveray.ddqn.util.Candlestick;
 import net.daveray.ddqn.util.TimeUtil;
 
 /**
  * High-speed file-backed feed adapter implementing LiveMarketFeed.
- * Automatically downloads and caches historical data from Yahoo Finance if the
- * local CSV is missing.
+ * Automatically downloads, computes 1m TA-Lib indicators, and caches 20-column
+ * historical data from Yahoo Finance when requested.
  */
 public class CsvFileFeedAdapter implements LiveMarketFeed {
-	private final String csvPath;
-	private final String tickerSymbol;
-	private final boolean appendMode;
-	private Bar1M[] cachedBars;
-	private int currentIndex = 0;
-	private TradingStatsTracker statsTracker;
+    private static final int STREAM_WARMUP_BARS = 180;
 
-	public CsvFileFeedAdapter(String csvPath, String tickerSymbol, boolean appendMode) {
-		this.csvPath = csvPath;
-		this.tickerSymbol = tickerSymbol;
-		this.appendMode = appendMode;
-	}
+    private final String csvPath;
+    private final String tickerSymbol;
+    private final boolean appendMode;
+    private Bar1M[] cachedBars;
+    private int currentIndex = 0;
+    private TradingStatsTracker statsTracker;
 
-	
+    public CsvFileFeedAdapter(String csvPath, String tickerSymbol, boolean appendMode) {
+        this.csvPath = csvPath;
+        this.tickerSymbol = tickerSymbol;
+        this.appendMode = appendMode;
+    }
+
     @Override
     public void connect() throws Exception {
         File file = new File(csvPath);
@@ -44,7 +47,7 @@ public class CsvFileFeedAdapter implements LiveMarketFeed {
         if (!appendMode) {
             if (!file.exists()) {
                 throw new IOException("Fatal: Backtest data lake file not found at " + csvPath
-                        + ". Please run with '--append true' to initialize it.");
+                        + ". Please run with '--append-history true' to initialize it.");
             }
             System.out.println("[FILE FEED] Operating in strict OFFLINE mode. Skipping network checks.");
             this.cachedBars = MarketDataParser.loadCsvData(csvPath, true);
@@ -65,35 +68,26 @@ public class CsvFileFeedAdapter implements LiveMarketFeed {
                 }
                 if (lastLine != null && !lastLine.startsWith("Timestamp")) {
                     String[] tokens = lastLine.split(",");
-                    lastInstant = TimeUtil.parseInstant(tokens[0]);
+                    lastInstant = TimeUtil.parseInstant(tokens[0].trim());
                 }
             }
         }
 
         Instant now = Instant.now();
+        IndicatorManager indicatorManager = new IndicatorManager();
 
         if (lastInstant == null) {
             System.out.printf("[FILE FEED] Initializing full lookback baseline for %s...%n", tickerSymbol);
             YFinanceClient client = new YFinanceClient();
             List<Candlestick> fetchedCandles = client.get1MinBars(tickerSymbol, 0, true);
 
-            if (file.getParentFile() != null) {
-                file.getParentFile().mkdirs();
-            }
+            Bar1M[] rawBars = fetchedCandles.stream()
+                    .map(CandleHelper::fromCandlestick)
+                    .toArray(Bar1M[]::new);
+            Bar1M[] enrichedBars = indicatorManager.enrichBars(rawBars);
+            MarketDataParser.writeEnrichedCsv(csvPath, enrichedBars);
 
-            try (PrintWriter writer = new PrintWriter(new FileWriter(file))) {
-                writer.println("Timestamp,Open,High,Low,Close,Volume");
-                for (Candlestick candle : fetchedCandles) {
-                	writer.printf(java.util.Locale.US, "%s,%.2f,%.2f,%.2f,%.2f,%d%n",
-                            candle.timestamp(),
-                            candle.open(),
-                            candle.high(),
-                            candle.low(),
-                            candle.close(),
-                            candle.volume());
-                }
-            }
-            System.out.printf("[FILE FEED] Successfully cached %d bars to %s%n", fetchedCandles.size(), csvPath);
+            System.out.printf("[FILE FEED] Successfully cached %d enriched bars to %s%n", enrichedBars.length, csvPath);
 
         } else if (now.isAfter(lastInstant)) {
             long missingSeconds = now.getEpochSecond() - lastInstant.getEpochSecond();
@@ -108,21 +102,19 @@ public class CsvFileFeedAdapter implements LiveMarketFeed {
                     List<Candlestick> appendBars = client.get1MinBars(tickerSymbol, lastInstant.getEpochSecond());
 
                     if (appendBars != null && !appendBars.isEmpty()) {
+                        List<Bar1M> tailWarmup = MarketDataParser.readTailBars(csvPath, STREAM_WARMUP_BARS);
+                        indicatorManager.warmUpFromHistory(tailWarmup);
+
                         try (PrintWriter writer = new PrintWriter(new FileWriter(file, true))) {
                             for (Candlestick candle : appendBars) {
                                 Instant candleTime = TimeUtil.parseInstant(candle.timestamp());
                                 if (candleTime.isAfter(lastInstant)) {
-                                	writer.printf(java.util.Locale.US, "%s,%.2f,%.2f,%.2f,%.2f,%d%n",
-                                            candle.timestamp(),
-                                            candle.open(),
-                                            candle.high(),
-                                            candle.low(),
-                                            candle.close(),
-                                            candle.volume());
+                                    Bar1M enriched = indicatorManager.onNewBar(CandleHelper.fromCandlestick(candle));
+                                    writer.println(MarketDataParser.formatEnrichedCsvRow(enriched));
                                 }
                             }
                         }
-                        System.out.println("[FILE FEED] Append complete. Data lake expanded successfully.");
+                        System.out.println("[FILE FEED] Append complete. Data lake expanded with 20-column rows.");
                     }
                 } catch (Exception e) {
                     System.err.println("[WARNING] Could not append data (Market likely closed): " + e.getMessage());

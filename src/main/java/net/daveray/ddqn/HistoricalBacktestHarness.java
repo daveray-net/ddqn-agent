@@ -5,7 +5,9 @@ import net.daveray.ddqn.calib.WalkForwardCalibrator;
 import net.daveray.ddqn.calib.WalkForwardCalibrator.CalibrationConfig;
 import net.daveray.ddqn.calib.WalkForwardRefitRunner;
 import net.daveray.ddqn.calib.WalkForwardRefitRunner.RefitConfig;
+import net.daveray.ddqn.chart.ChartSet;
 import net.daveray.ddqn.data.CsvFileFeedAdapter;
+import net.daveray.ddqn.env.BracketConfig;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv.Bar1M;
 import net.daveray.ddqn.eps.EpsilonPolicy;
@@ -60,13 +62,15 @@ import net.daveray.ddqn.util.ModelCheckpointUtil;
  * Delegates financial accounting to TradingStatsTracker, RL telemetry to TrainingStatsTracker
  * (with explicit NetworkArchitecture wiring for NoisyNet-aware reporting), checkpoint persistence
  * checks to ModelCheckpointUtil, calibration to WalkForwardCalibrator, and rolling refits to WalkForwardRefitRunner.
+ * Supports multi-timeframe ChartSet lookbacks (--lookback-5m, --lookback-30m) and
+ * hybrid Fixed-vs-ATR BracketConfig rules.
+
  */
 public class HistoricalBacktestHarness {
     static final String csvPath = "data/NQ_1M_Historical.csv";
     static final String tradeLedgerPath = "logs/backtest_trades.tsv";
     static final String evalTradeLedgerPath = "logs/eval_best_trades.tsv";
 
-    private static final int LOOKBACK_5M_COUNT = 4; // 20 minutes total history lookback
     private static final int MINUTES_PER_MACRO_BAR = 5;
     private static final int MIN_FORWARD_BARS = 1500; // ~25 hours of forward data per randomized episode
 
@@ -80,20 +84,32 @@ public class HistoricalBacktestHarness {
     public static void runBacktest(String symbol, double slippage, double stopLoss, double takeProfit,
                                    double contractMult, double profitTarget, double maxDrawdown,
                                    int contracts, boolean appendHistory, NetworkConfig netConfig) {
+        runBacktest(symbol, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                slippage, BracketConfig.fixed(stopLoss, takeProfit),
+                contractMult, profitTarget, maxDrawdown, contracts, appendHistory, netConfig);
+    }
+
+    public static void runBacktest(String symbol, int lookback5m, int lookback30m,
+                                   double slippage, BracketConfig bracketConfig,
+                                   double contractMult, double profitTarget, double maxDrawdown,
+                                   int contracts, boolean appendHistory, NetworkConfig netConfig) {
 
         NetworkConfig activeConfig = (netConfig != null) ? netConfig : NetworkConfig.singleDefault();
+        BracketConfig activeBrackets = (bracketConfig != null) ? bracketConfig : BracketConfig.fixed(15.0, 45.0);
         String activeWeightsFile = activeConfig.weightsPath();
         String activeBestWeightsFile = activeConfig.bestWeightsPath();
 
         CsvFileFeedAdapter feed = initializeFeed(symbol, appendHistory, "[BACKTEST]",
-                String.format("Arch: %s | N-Step: %d | Contracts: %d | Mult: $%.2f/pt",
-                        activeConfig.architecture(), activeConfig.nStep(), contracts, contractMult));
+                String.format("Arch: %s | N-Step: %d | Lookback: %dx5m/%dx30m | Brackets: %s | Contracts: %d | Mult: $%.2f/pt",
+                        activeConfig.architecture(), activeConfig.nStep(), lookback5m, lookback30m,
+                        activeBrackets.describe(), contracts, contractMult));
         if (feed == null) {
             return;
         }
 
         RiskManagedMultiTimeframeMarketEnv env = createEnvironment(
-                feed, symbol, slippage, stopLoss, takeProfit, contractMult, profitTarget, maxDrawdown, contracts);
+                feed, symbol, lookback5m, lookback30m, slippage, activeBrackets,
+                contractMult, profitTarget, maxDrawdown, contracts);
 
         int trainingEpisodes = 100;
 
@@ -178,8 +194,19 @@ public class HistoricalBacktestHarness {
                                      double contractMult, double profitTarget, double maxDrawdown,
                                      int contracts, boolean appendHistory, NetworkConfig netConfig,
                                      int evalEpisodes) {
+        runEvaluation(symbol, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                slippage, BracketConfig.fixed(stopLoss, takeProfit),
+                contractMult, profitTarget, maxDrawdown, contracts, appendHistory, netConfig, evalEpisodes);
+    }
+
+    public static void runEvaluation(String symbol, int lookback5m, int lookback30m,
+                                     double slippage, BracketConfig bracketConfig,
+                                     double contractMult, double profitTarget, double maxDrawdown,
+                                     int contracts, boolean appendHistory, NetworkConfig netConfig,
+                                     int evalEpisodes) {
 
         NetworkConfig activeConfig = (netConfig != null) ? netConfig : NetworkConfig.singleDefault();
+        BracketConfig activeBrackets = (bracketConfig != null) ? bracketConfig : BracketConfig.fixed(15.0, 45.0);
         String targetWeightsFile = activeConfig.weightsPath();
         int episodes = Math.max(1, evalEpisodes);
 
@@ -189,14 +216,16 @@ public class HistoricalBacktestHarness {
         }
 
         CsvFileFeedAdapter feed = initializeFeed(symbol, appendHistory, "[EVAL]",
-                String.format("Arch: %s | Checkpoint: %s | Episodes: %d",
-                        activeConfig.architecture(), targetWeightsFile, episodes));
+                String.format("Arch: %s | Checkpoint: %s | Lookback: %dx5m/%dx30m | Brackets: %s | Episodes: %d",
+                        activeConfig.architecture(), targetWeightsFile, lookback5m, lookback30m,
+                        activeBrackets.describe(), episodes));
         if (feed == null) {
             return;
         }
 
         RiskManagedMultiTimeframeMarketEnv env = createEnvironment(
-                feed, symbol, slippage, stopLoss, takeProfit, contractMult, profitTarget, maxDrawdown, contracts);
+                feed, symbol, lookback5m, lookback30m, slippage, activeBrackets,
+                contractMult, profitTarget, maxDrawdown, contracts);
 
         // RunMode.EVAL enforces zero epsilon and deterministic zero-noise inference for NoisyNets
         EpsilonPolicy evalPolicy = EpsilonPolicy.forMode(RunMode.EVAL);
@@ -251,19 +280,31 @@ public class HistoricalBacktestHarness {
                                                  double contractMult, double profitTarget, double maxDrawdown,
                                                  int contracts, boolean appendHistory, NetworkConfig netConfig,
                                                  CalibrationConfig calibConfig) {
+        runWalkForwardCalibration(symbol, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                slippage, BracketConfig.fixed(stopLoss, takeProfit),
+                contractMult, profitTarget, maxDrawdown, contracts, appendHistory, netConfig, calibConfig);
+    }
+
+    public static void runWalkForwardCalibration(String symbol, int lookback5m, int lookback30m,
+                                                 double slippage, BracketConfig bracketConfig,
+                                                 double contractMult, double profitTarget, double maxDrawdown,
+                                                 int contracts, boolean appendHistory, NetworkConfig netConfig,
+                                                 CalibrationConfig calibConfig) {
         NetworkConfig activeConfig = (netConfig != null) ? netConfig : NetworkConfig.rainbowIqnDefault();
+        BracketConfig activeBrackets = (bracketConfig != null) ? bracketConfig : BracketConfig.fixed(15.0, 45.0);
         CsvFileFeedAdapter feed = initializeFeed(symbol, appendHistory, "[CALIBRATE]",
-                String.format("Arch: %s | N-Step: %d | Quantiles: %d | CVaR: %.2f | Contracts: %d | Mult: $%.2f/pt",
+                String.format("Arch: %s | N-Step: %d | Quantiles: %d | CVaR: %.2f | Lookback: %dx5m/%dx30m | Brackets: %s | Contracts: %d | Mult: $%.2f/pt",
                         activeConfig.architecture(), activeConfig.nStep(),
-                        activeConfig.numQuantiles(), activeConfig.cvarAlpha(), contracts, contractMult));
+                        activeConfig.numQuantiles(), activeConfig.cvarAlpha(),
+                        lookback5m, lookback30m, activeBrackets.describe(), contracts, contractMult));
         if (feed == null) {
             return;
         }
 
         Bar1M[] bar1mArray = feed.getAllCachedBars().toArray(new Bar1M[0]);
         WalkForwardCalibrator calibrator = new WalkForwardCalibrator(
-                bar1mArray, symbol, LOOKBACK_5M_COUNT,
-                slippage, stopLoss, takeProfit,
+                bar1mArray, symbol, lookback5m, lookback30m,
+                slippage, activeBrackets,
                 contractMult, profitTarget, maxDrawdown,
                 contracts, activeConfig, calibConfig
         );
@@ -278,10 +319,22 @@ public class HistoricalBacktestHarness {
                                        double contractMult, double profitTarget, double maxDrawdown,
                                        int contracts, boolean appendHistory, NetworkConfig netConfig,
                                        RefitConfig refitConfig) {
+        runWeekendRefit(symbol, ChartSet.DEFAULT_LOOKBACK_5M, ChartSet.DEFAULT_LOOKBACK_30M,
+                slippage, BracketConfig.fixed(stopLoss, takeProfit),
+                contractMult, profitTarget, maxDrawdown, contracts, appendHistory, netConfig, refitConfig);
+    }
+
+    public static void runWeekendRefit(String symbol, int lookback5m, int lookback30m,
+                                       double slippage, BracketConfig bracketConfig,
+                                       double contractMult, double profitTarget, double maxDrawdown,
+                                       int contracts, boolean appendHistory, NetworkConfig netConfig,
+                                       RefitConfig refitConfig) {
         NetworkConfig activeConfig = (netConfig != null) ? netConfig : NetworkConfig.rainbowIqnDefault();
+        BracketConfig activeBrackets = (bracketConfig != null) ? bracketConfig : BracketConfig.fixed(15.0, 45.0);
         CsvFileFeedAdapter feed = initializeFeed(symbol, appendHistory, "[REFIT]",
-                String.format("Arch: %s | Weights: %s | LR Scale: %.2fx | Updates: %d",
+                String.format("Arch: %s | Weights: %s | Lookback: %dx5m/%dx30m | Brackets: %s | LR Scale: %.2fx | Updates: %d",
                         activeConfig.architecture(), activeConfig.weightsPath(),
+                        lookback5m, lookback30m, activeBrackets.describe(),
                         refitConfig.lrScale(), refitConfig.refitGradientUpdates()));
         if (feed == null) {
             return;
@@ -289,8 +342,8 @@ public class HistoricalBacktestHarness {
 
         Bar1M[] bar1mArray = feed.getAllCachedBars().toArray(new Bar1M[0]);
         WalkForwardRefitRunner runner = new WalkForwardRefitRunner(
-                bar1mArray, symbol, LOOKBACK_5M_COUNT,
-                slippage, stopLoss, takeProfit,
+                bar1mArray, symbol, lookback5m, lookback30m,
+                slippage, activeBrackets,
                 contractMult, profitTarget, maxDrawdown,
                 contracts, activeConfig, refitConfig
         );
@@ -302,7 +355,7 @@ public class HistoricalBacktestHarness {
         System.out.printf("%s Initializing feed adapter for %s (%s)...%n", tag, symbol, details);
         try {
             feed.connect();
-            feed.fetchHistoricalLookback(symbol, LOOKBACK_5M_COUNT * MINUTES_PER_MACRO_BAR);
+            feed.fetchHistoricalLookback(symbol, ChartSet.DEFAULT_LOOKBACK_5M * MINUTES_PER_MACRO_BAR);
             return feed;
         } catch (Exception e) {
             System.err.println("Fatal: Failed to initialize historical feed adapter: " + e.getMessage());
@@ -312,16 +365,17 @@ public class HistoricalBacktestHarness {
     }
 
     private static RiskManagedMultiTimeframeMarketEnv createEnvironment(
-            CsvFileFeedAdapter feed, String symbol, double slippage, double stopLoss, double takeProfit,
+            CsvFileFeedAdapter feed, String symbol, int lookback5m, int lookback30m,
+            double slippage, BracketConfig bracketConfig,
             double contractMult, double profitTarget, double maxDrawdown, int contracts) {
         Bar1M[] bar1mArray = feed.getAllCachedBars().toArray(new Bar1M[0]);
         return new RiskManagedMultiTimeframeMarketEnv(
                 bar1mArray,
                 symbol,
-                LOOKBACK_5M_COUNT,
+                lookback5m,
+                lookback30m,
                 slippage,
-                stopLoss,
-                takeProfit,
+                bracketConfig,
                 contractMult,
                 profitTarget,
                 maxDrawdown,

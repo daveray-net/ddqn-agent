@@ -6,6 +6,8 @@ import java.util.List;
 import java.util.Map;
 
 import net.daveray.ddqn.agent.DDQNAgent;
+import net.daveray.ddqn.chart.ChartSet;
+import net.daveray.ddqn.env.BracketConfig;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv.Bar1M;
 import net.daveray.ddqn.env.WindowSpec;
@@ -84,9 +86,9 @@ public class WalkForwardCalibrator {
     private final Bar1M[] masterBars;
     private final String symbol;
     private final int lookback5mBars;
+    private final int lookback30mBars;
     private final double slippage;
-    private final double stopLoss;
-    private final double takeProfit;
+    private final BracketConfig bracketConfig;
     private final double contractMult;
     private final double profitTarget;
     private final double maxDrawdown;
@@ -98,12 +100,22 @@ public class WalkForwardCalibrator {
                                  double slippage, double stopLoss, double takeProfit,
                                  double contractMult, double profitTarget, double maxDrawdown,
                                  int contracts, NetworkConfig netConfig, CalibrationConfig calibConfig) {
+        this(masterBars, symbol, lookback5mBars, ChartSet.DEFAULT_LOOKBACK_30M,
+                slippage, BracketConfig.fixed(stopLoss, takeProfit),
+                contractMult, profitTarget, maxDrawdown, contracts, netConfig, calibConfig);
+    }
+
+    public WalkForwardCalibrator(Bar1M[] masterBars, String symbol,
+                                 int lookback5mBars, int lookback30mBars,
+                                 double slippage, BracketConfig bracketConfig,
+                                 double contractMult, double profitTarget, double maxDrawdown,
+                                 int contracts, NetworkConfig netConfig, CalibrationConfig calibConfig) {
         this.masterBars = masterBars;
         this.symbol = symbol;
-        this.lookback5mBars = lookback5mBars;
+        this.lookback5mBars = Math.max(4, lookback5mBars);
+        this.lookback30mBars = Math.max(2, lookback30mBars);
         this.slippage = slippage;
-        this.stopLoss = stopLoss;
-        this.takeProfit = takeProfit;
+        this.bracketConfig = (bracketConfig != null) ? bracketConfig : BracketConfig.fixed(15.0, 45.0);
         this.contractMult = contractMult;
         this.profitTarget = profitTarget;
         this.maxDrawdown = maxDrawdown;
@@ -113,7 +125,7 @@ public class WalkForwardCalibrator {
     }
 
     public CalibrationOutcome execute() {
-        int warmup1mBars = Math.max(100, lookback5mBars * 5);
+        int warmup1mBars = Math.max(100, Math.max(lookback5mBars * 5, lookback30mBars * 30));
         List<CalibrationFold> folds = WindowSpec.buildExpandingFolds(
                 warmup1mBars, masterBars.length, calibConfig.numFolds(), calibConfig.maxEpisode5mSteps());
 
@@ -375,9 +387,9 @@ public class WalkForwardCalibrator {
                 masterBars,
                 symbol,
                 lookback5mBars,
+                lookback30mBars,
                 slippage,
-                stopLoss,
-                takeProfit,
+                bracketConfig,
                 contractMult,
                 profitTarget,
                 maxDrawdown,

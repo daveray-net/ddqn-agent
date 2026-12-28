@@ -17,6 +17,7 @@
         <maven.compiler.target>25</maven.compiler.target>
         <maven.compiler.release>25</maven.compiler.release>
         <jackson.version>2.17.0</jackson.version>
+        <talib.version>0.8.4</talib.version>
         <!-- Instruct Maven to generate a build timestamp in your preferred format -->
         <maven.build.timestamp.format>yyyy-MM-dd</maven.build.timestamp.format>
         <buildDate>${maven.build.timestamp}</buildDate>
@@ -29,7 +30,14 @@
             <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
         </dependency>
-
+        
+        <!-- Pure-Java TA-Lib Technical Analysis Engine -->
+        <dependency>
+            <groupId>io.github.ta-lib</groupId>
+            <artifactId>ta-lib</artifactId>
+            <version>${talib.version}</version>
+        </dependency>
+        
         <!-- New Dependency on Your TopstepX Live Client Library Library -->
         <dependency>
             <groupId>net.daveray</groupId>

@@ -1,0 +1,18 @@
+Stoch: %K length: 9, %K smoothing: 1, %D smoothing: 3  %K [ ], %D [X], Upper:, 80 Lower: 20
+Stoch: %K length: 14, %K smoothing: 1, %D smoothing: 3  %K [ ], %D [X], Upper:, 80 Lower: 20
+Stoch: %K length: 40, %K smoothing: 1, %D smoothing: 4  %K [ ], %D [X], Upper:, 80 Lower: 20
+Stoch: %K length: 60, %K smoothing: 10, %D smoothing: 10  %K [ ], %D [X], Upper:, 80 Lower: 20
+ATR: Length: 14
+VWAP: Close Session
+AVWAP: Close ny-session-open
+MACD: fast length: 3, slowlength: 10, Close, signal length: 16, ocillator: SMA, signal: SMA
+SMA: length: 21 exp
+SMA: length: 42 exp
+SMA: length: 84 exp
+SMA: length: 9, close, offset: 0, SMA, smoothing length: 21
+
+target: 3x ATR
+stop: 2x ATR
+
+BB1: length:15, Mult: 1, Offset: 0, SMA
+BB2: length:15, Mult: 2, Offset: 0, SMA

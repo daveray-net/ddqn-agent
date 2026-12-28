@@ -4,9 +4,9 @@ import java.time.Instant;
 import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
-import java.util.ArrayList;
-import java.util.List;
 
+import net.daveray.ddqn.chart.ChartSet;
+import net.daveray.ddqn.env.BracketConfig;
 import net.daveray.ddqn.env.RiskManagedMultiTimeframeMarketEnv;
 import net.daveray.ddqn.stats.TradingStatsTracker;
 import net.daveray.ddqn.stats.TradingStatsTracker.ExitReason;
@@ -26,7 +26,11 @@ import net.daveray.ddqn.stats.TradingStatsTracker.TradeSide;
  * 15:45 / 15:50 ET MOC EOD flatten guardrails, enforcing 1-macro-bar minimum holds,
  * and applies anti-cascade consecutive stop-loss cooldowns synchronized with the
  * 19-feature observation vector in RiskManagedMultiTimeframeMarketEnv.
- **/
+ * Synchronizes incoming 1-minute bars across ChartSet (1m, 5m, 30m, Daily),
+ * enforces 15:45 / 15:50 ET MOC EOD flatten guardrails, locks fixed or N*ATR
+ * stop-loss/take-profit brackets on entry via BracketConfig, and maintains
+ * anti-cascade consecutive stop-loss cooldown parity with RiskManagedMultiTimeframeMarketEnv.
+ */
 public class LiveMarketOrchestrator {
 
     public static final int ACTION_HOLD = 0;
@@ -46,16 +50,15 @@ public class LiveMarketOrchestrator {
     private static final int CASCADE_COOLDOWN_MACRO_BARS = 6; // 6 x 5m bars = 30 minutes
 
     private final String contractSymbol;
-    private final int lookbackMacroBars;
     private final int minutesPerMacroBar; // Tunable macro window: 5, 10, 15, 30
-    private final int stateDim;
     private final int contracts;
-
-    // Store structural history for feature engineering
-    private final List<RiskManagedMultiTimeframeMarketEnv.Bar1M> historical1mBars = new ArrayList<>();
+    private final ChartSet chartSet;
+    private final BracketConfig bracketConfig;
 
     private int currentPosition = POSITION_FLAT;
     private double entryPrice = 0.0;
+    private double activeStopDistance = 0.0;
+    private double activeTargetDistance = 0.0;
     private String entryTimestamp = "";
     private String entryMacroBarTimestamp = "";
     private String lastStopLossBarTimestamp = "";
@@ -68,8 +71,6 @@ public class LiveMarketOrchestrator {
 
     // Risk Management & Prop-Firm Parameters
     private final double slippage;
-    private final double stopLossPoints;
-    private final double takeProfitPoints;
     private final double contractMult;
     private final double profitTarget;
     private final double maxDrawdown;
@@ -79,14 +80,8 @@ public class LiveMarketOrchestrator {
     public LiveMarketOrchestrator(int lookbackMacroBars, int minutesPerMacroBar,
                                   double slippage, double stopLossPoints, double takeProfitPoints,
                                   double contractMult, double profitTarget, double maxDrawdown) {
-        this("NQ=F", lookbackMacroBars, minutesPerMacroBar, slippage, stopLossPoints, takeProfitPoints,
-                contractMult, profitTarget, maxDrawdown, 1);
-    }
-
-    public LiveMarketOrchestrator(String contractSymbol, int lookbackMacroBars, int minutesPerMacroBar,
-                                  double slippage, double stopLossPoints, double takeProfitPoints,
-                                  double contractMult, double profitTarget, double maxDrawdown) {
-        this(contractSymbol, lookbackMacroBars, minutesPerMacroBar, slippage, stopLossPoints, takeProfitPoints,
+        this("NQ=F", lookbackMacroBars, ChartSet.DEFAULT_LOOKBACK_30M, minutesPerMacroBar,
+                slippage, BracketConfig.fixed(stopLossPoints, takeProfitPoints),
                 contractMult, profitTarget, maxDrawdown, 1);
     }
 
@@ -94,28 +89,36 @@ public class LiveMarketOrchestrator {
                                   double slippage, double stopLossPoints, double takeProfitPoints,
                                   double contractMult, double profitTarget, double maxDrawdown,
                                   int contracts) {
+        this(contractSymbol, lookbackMacroBars, ChartSet.DEFAULT_LOOKBACK_30M, minutesPerMacroBar,
+                slippage, BracketConfig.fixed(stopLossPoints, takeProfitPoints),
+                contractMult, profitTarget, maxDrawdown, contracts);
+    }
+
+    public LiveMarketOrchestrator(String contractSymbol, int lookback5mBars, int lookback30mBars,
+                                  int minutesPerMacroBar, double slippage, BracketConfig bracketConfig,
+                                  double contractMult, double profitTarget, double maxDrawdown,
+                                  int contracts) {
         this.contractSymbol = (contractSymbol != null && !contractSymbol.isBlank()) ? contractSymbol : "NQ=F";
-        this.lookbackMacroBars = lookbackMacroBars;
-        this.minutesPerMacroBar = minutesPerMacroBar;
-        // 16 OHLC features (4 x 4) + currentPosition + activeCooldownSide + normalizedCooldownRem = 19
-        this.stateDim = (lookbackMacroBars * 4) + 3;
+        this.minutesPerMacroBar = Math.max(1, minutesPerMacroBar);
+        this.chartSet = new ChartSet(lookback5mBars, lookback30mBars);
+        this.bracketConfig = (bracketConfig != null) ? bracketConfig : BracketConfig.defaults();
         this.slippage = slippage;
-        this.stopLossPoints = stopLossPoints;
-        this.takeProfitPoints = takeProfitPoints;
         this.contractMult = contractMult;
         this.profitTarget = profitTarget;
         this.maxDrawdown = maxDrawdown;
         this.contracts = Math.max(1, contracts);
     }
 
-    public int getStateDim() { return this.stateDim; }
+    public int getStateDim() { return chartSet.getStateDim(); }
     public int getCurrentPosition() { return this.currentPosition; }
     public int getContracts() { return this.contracts; }
-    public int getRequiredWarmupBars() { return this.lookbackMacroBars * this.minutesPerMacroBar; }
-    public int getCachedBarCount() { return this.historical1mBars.size(); }
+    public ChartSet getChartSet() { return this.chartSet; }
+    public BracketConfig getBracketConfig() { return this.bracketConfig; }
+    public int getRequiredWarmupBars() { return chartSet.getRequiredWarmup1mBars(); }
+    public int getCachedBarCount() { return chartSet.chart1m().size(); }
 
     public boolean hasMinimumWarmup() {
-        return historical1mBars.size() >= getRequiredWarmupBars();
+        return chartSet.hasMinimumWarmup();
     }
 
     public void setStatsTracker(TradingStatsTracker statsTracker) {
@@ -147,8 +150,8 @@ public class LiveMarketOrchestrator {
     }
 
     /**
-     * Ingests a brand new 1-minute bar, evaluates 15:50 ET MOC EOD auto-flatten,
-     * and checks intraday bracket risk.
+     * Ingests a newly completed 1-minute bar into ChartSet, evaluates 15:50 ET MOC
+     * auto-flatten, and monitors entry-locked SL/TP brackets.
      *
      * @return true if an intraday risk liquidation or EOD flatten occurred.
      */
@@ -157,11 +160,7 @@ public class LiveMarketOrchestrator {
             return false;
         }
         this.latestBarTimestamp = newBar.timestamp;
-        historical1mBars.add(newBar);
-        // Keep buffer size lean to prevent memory leaks
-        if (historical1mBars.size() > 500) {
-            historical1mBars.remove(0);
-        }
+        chartSet.ingestMinuteBar(newBar);
 
         LocalTime nyTime = getNyLocalTime(newBar.timestamp);
 
@@ -171,15 +170,17 @@ public class LiveMarketOrchestrator {
                 System.out.printf("[EOD FLATTEN] 15:50 ET MOC rule liquidating Long (%d) at %.2f%n", contracts, exitPrice);
                 recordClose(TradeSide.LONG, exitPrice, newBar.timestamp, ExitReason.EOD_FLATTEN);
                 return true;
-            } else if (newBar.low <= entryPrice - stopLossPoints) {
-                double exitPrice = entryPrice - stopLossPoints;
-                System.out.printf("[RISK] Intraday Stop Loss Hit! Liquidating Long (%d) at %.2f%n", contracts, exitPrice);
+            } else if (newBar.low <= entryPrice - activeStopDistance) {
+                double exitPrice = entryPrice - activeStopDistance;
+                System.out.printf("[RISK] Intraday Stop Loss Hit (%.2f pts)! Liquidating Long (%d) at %.2f%n",
+                        activeStopDistance, contracts, exitPrice);
                 this.lastStopLossBarTimestamp = newBar.timestamp;
                 recordClose(TradeSide.LONG, exitPrice, newBar.timestamp, ExitReason.STOP_LOSS);
                 return true;
-            } else if (newBar.high >= entryPrice + takeProfitPoints) {
-                double exitPrice = entryPrice + takeProfitPoints;
-                System.out.printf("[RISK] Intraday Take Profit Hit! Liquidating Long (%d) at %.2f%n", contracts, exitPrice);
+            } else if (newBar.high >= entryPrice + activeTargetDistance) {
+                double exitPrice = entryPrice + activeTargetDistance;
+                System.out.printf("[RISK] Intraday Take Profit Hit (%.2f pts)! Liquidating Long (%d) at %.2f%n",
+                        activeTargetDistance, contracts, exitPrice);
                 recordClose(TradeSide.LONG, exitPrice, newBar.timestamp, ExitReason.TAKE_PROFIT);
                 return true;
             }
@@ -189,15 +190,17 @@ public class LiveMarketOrchestrator {
                 System.out.printf("[EOD FLATTEN] 15:50 ET MOC rule liquidating Short (%d) at %.2f%n", contracts, exitPrice);
                 recordClose(TradeSide.SHORT, exitPrice, newBar.timestamp, ExitReason.EOD_FLATTEN);
                 return true;
-            } else if (newBar.high >= entryPrice + stopLossPoints) {
-                double exitPrice = entryPrice + stopLossPoints;
-                System.out.printf("[RISK] Intraday Stop Loss Hit! Liquidating Short (%d) at %.2f%n", contracts, exitPrice);
+            } else if (newBar.high >= entryPrice + activeStopDistance) {
+                double exitPrice = entryPrice + activeStopDistance;
+                System.out.printf("[RISK] Intraday Stop Loss Hit (%.2f pts)! Liquidating Short (%d) at %.2f%n",
+                        activeStopDistance, contracts, exitPrice);
                 this.lastStopLossBarTimestamp = newBar.timestamp;
                 recordClose(TradeSide.SHORT, exitPrice, newBar.timestamp, ExitReason.STOP_LOSS);
                 return true;
-            } else if (newBar.low <= entryPrice - takeProfitPoints) {
-                double exitPrice = entryPrice - takeProfitPoints;
-                System.out.printf("[RISK] Intraday Take Profit Hit! Liquidating Short (%d) at %.2f%n", contracts, exitPrice);
+            } else if (newBar.low <= entryPrice - activeTargetDistance) {
+                double exitPrice = entryPrice - activeTargetDistance;
+                System.out.printf("[RISK] Intraday Take Profit Hit (%.2f pts)! Liquidating Short (%d) at %.2f%n",
+                        activeTargetDistance, contracts, exitPrice);
                 recordClose(TradeSide.SHORT, exitPrice, newBar.timestamp, ExitReason.TAKE_PROFIT);
                 return true;
             }
@@ -207,8 +210,7 @@ public class LiveMarketOrchestrator {
 
     /**
      * Advances the anti-cascade cooldown timer by one completed macro boundary
-     * BEFORE generating the live observation vector so getLiveObservation() reflects
-     * the exact post-decrement cooldown state seen by RiskManagedMultiTimeframeMarketEnv.step5M().
+     * BEFORE building the live observation vector to match RiskManagedMultiTimeframeMarketEnv.
      */
     public void onMacroBoundaryTick() {
         if (cooldownMacroBarsRemaining > 0) {
@@ -221,11 +223,7 @@ public class LiveMarketOrchestrator {
     }
 
     /**
-     * Executes order decisions on macro boundaries (5m, 10m, etc.) and updates internal state.
-     * Note: Call onMacroBoundaryTick() immediately prior to getLiveObservation() so cooldown
-     * decrements once per macro bar before inference.
-     * Note: Call onMacroBoundaryTick() immediately prior to getLiveObservation() so cooldown
-     * decrements once per macro bar before inference.
+     * Executes order decisions on macro boundaries (5m) and updates internal state.
      *
      * @return true if an actual broker order should be routed (state changed).
      */
@@ -244,11 +242,9 @@ public class LiveMarketOrchestrator {
                             executionPrice, cooldownMacroBarsRemaining);
                     return false;
                 }
-                currentPosition = POSITION_LONG;
-                entryPrice = executionPrice;
-                entryTimestamp = latestBarTimestamp;
-                entryMacroBarTimestamp = latestBarTimestamp;
-                System.out.printf("[EXECUTION] Opened Live LONG Position (%d contracts) at %.2f%n", contracts, entryPrice);
+                openPosition(POSITION_LONG, executionPrice);
+                System.out.printf("[EXECUTION] Opened Live LONG Position (%d contracts) at %.2f [SL: %.2f pts | TP: %.2f pts]%n",
+                        contracts, entryPrice, activeStopDistance, activeTargetDistance);
                 return true;
             } else if (currentPosition == POSITION_SHORT && !sameBarAsEntry) {
                 System.out.printf("[EXECUTION] Closed Live SHORT Position (%d contracts) at %.2f (Flattened).%n", contracts, executionPrice);
@@ -262,11 +258,9 @@ public class LiveMarketOrchestrator {
                             executionPrice, cooldownMacroBarsRemaining);
                     return false;
                 }
-                currentPosition = POSITION_SHORT;
-                entryPrice = executionPrice;
-                entryTimestamp = latestBarTimestamp;
-                entryMacroBarTimestamp = latestBarTimestamp;
-                System.out.printf("[EXECUTION] Opened Live SHORT Position (%d contracts) at %.2f%n", contracts, entryPrice);
+                openPosition(POSITION_SHORT, executionPrice);
+                System.out.printf("[EXECUTION] Opened Live SHORT Position (%d contracts) at %.2f [SL: %.2f pts | TP: %.2f pts]%n",
+                        contracts, entryPrice, activeStopDistance, activeTargetDistance);
                 return true;
             } else if (currentPosition == POSITION_LONG && !sameBarAsEntry) {
                 System.out.printf("[EXECUTION] Closed Live LONG Position (%d contracts) at %.2f (Flattened).%n", contracts, executionPrice);
@@ -275,6 +269,16 @@ public class LiveMarketOrchestrator {
             }
         }
         return false;
+    }
+
+    private void openPosition(int side, double executionPrice) {
+        double currentAtr = chartSet.latestAtr14();
+        this.currentPosition = side;
+        this.entryPrice = executionPrice;
+        this.activeStopDistance = bracketConfig.resolveStopLossPoints(currentAtr);
+        this.activeTargetDistance = bracketConfig.resolveTakeProfitPoints(currentAtr);
+        this.entryTimestamp = latestBarTimestamp;
+        this.entryMacroBarTimestamp = latestBarTimestamp;
     }
 
     private void recordClose(TradeSide side, double exitPrice, String exitTimestamp, ExitReason reason) {
@@ -316,54 +320,26 @@ public class LiveMarketOrchestrator {
 
         currentPosition = POSITION_FLAT;
         entryPrice = 0.0;
+        activeStopDistance = 0.0;
+        activeTargetDistance = 0.0;
         entryTimestamp = "";
         entryMacroBarTimestamp = "";
     }
 
     /**
-     * Generates a synchronized 19-feature observation array matching RiskManagedMultiTimeframeMarketEnv:
-     * [16 normalized 5m OHLC features] + [currentPosition, activeCooldownSide, normalizedCooldownRem].
+     * Generates the multi-timeframe observation array from ChartSet matching RiskManagedMultiTimeframeMarketEnv.
      */
     public double[] getLiveObservation() {
-        int requiredBars = getRequiredWarmupBars();
-        if (historical1mBars.size() < requiredBars) {
+        if (!chartSet.hasMinimumWarmup()) {
             throw new IllegalStateException(String.format(
-                    "Insufficient 1m warmup bars for observation: have %d, need %d",
-                    historical1mBars.size(), requiredBars));
-        }
-
-        double[] obs = new double[stateDim];
-        int total1mSize = historical1mBars.size();
-        double currentBasePrice = historical1mBars.get(total1mSize - 1).close;
-        int obsPtr = 0;
-
-        for (int b = lookbackMacroBars - 1; b >= 0; b--) {
-            int endOffset = (total1mSize - 1) - (b * minutesPerMacroBar);
-            int startOffset = endOffset - (minutesPerMacroBar - 1);
-
-            double openMacro = historical1mBars.get(startOffset).open;
-            double closeMacro = historical1mBars.get(endOffset).close;
-            double highMacro = Double.MIN_VALUE;
-            double lowMacro = Double.MAX_VALUE;
-
-            for (int i = startOffset; i <= endOffset; i++) {
-                RiskManagedMultiTimeframeMarketEnv.Bar1M bar = historical1mBars.get(i);
-                if (bar.high > highMacro) highMacro = bar.high;
-                if (bar.low < lowMacro) lowMacro = bar.low;
-            }
-
-            obs[obsPtr++] = (openMacro - currentBasePrice) / 20.0;
-            obs[obsPtr++] = (highMacro - currentBasePrice) / 20.0;
-            obs[obsPtr++] = (lowMacro - currentBasePrice) / 20.0;
-            obs[obsPtr++] = (closeMacro - currentBasePrice) / 20.0;
+                    "Insufficient warmup bars for multi-timeframe observation: 5m=%d/%d, 30m=%d/%d",
+                    chartSet.chart5m().size(), chartSet.getLookback5mBars(),
+                    chartSet.chart30m().size(), chartSet.getLookback30mBars()));
         }
 
         double activeCooldownSide = (cooldownMacroBarsRemaining > 0) ? (double) consecutiveLossSide : 0.0;
         double normalizedCooldownRem = (double) cooldownMacroBarsRemaining / (double) CASCADE_COOLDOWN_MACRO_BARS;
 
-        obs[obsPtr++] = (double) currentPosition;
-        obs[obsPtr++] = activeCooldownSide;
-        obs[obsPtr]   = normalizedCooldownRem;
-        return obs;
+        return chartSet.buildObservation(currentPosition, (int) activeCooldownSide, normalizedCooldownRem);
     }
 }

@@ -6,6 +6,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.util.concurrent.ThreadLocalRandom;
 
+import net.daveray.ddqn.chart.ChartSet;
 import net.daveray.ddqn.stats.TradingStatsTracker;
 import net.daveray.ddqn.stats.TradingStatsTracker.ExitReason;
 import net.daveray.ddqn.stats.TradingStatsTracker.TradeRecord;
@@ -27,6 +28,12 @@ import net.daveray.ddqn.stats.TradingStatsTracker.TradeSide;
  * the 15:45 - 18:00 ET closing / CME maintenance window while keeping Globex training active.
  * Includes anti-cascade consecutive stop-loss cooldown parity with LiveMarketOrchestrator.
  * exposing cooldown side and normalized remaining bars directly in the 19-feature observation tensor.
+ * Upgraded Multi-Timeframe Environment backed by virtual ChartSet (1m, 5m, 30m, Daily),
+ * synchronized 1m TA-Lib indicators, hybrid fixed-point vs. entry-locked ATR risk brackets,
+ * 15:45 / 15:50 ET MOC EOD flatten guardrails, and anti-cascade consecutive stop-loss cooldowns.
+ * Upgraded Environment with Intraday Risk Management, Virtual Multi-Timeframe Charts (1m/5m/30m/Daily),
+ * Hybrid Fixed-Points vs. ATR Brackets, and 15:45 / 15:50 ET MOC EOD Flatten.
+ * Exposes cooldown side and normalized remaining bars directly in the dynamic observation tensor.
  */
 public class RiskManagedMultiTimeframeMarketEnv {
 
@@ -47,30 +54,41 @@ public class RiskManagedMultiTimeframeMarketEnv {
     private static final int CASCADE_COOLDOWN_MACRO_BARS = 6; // 6 x 5m bars = 30 minutes
 
     public static class Bar1M {
+        private static final double[] EMPTY_INDICATORS = new double[0];
+
         public final String timestamp;
         public final double open, high, low, close;
         public final long volume;
+        public final double[] indicators;
 
         public Bar1M(String timestamp, double open, double high, double low, double close, long volume) {
+            this(timestamp, open, high, low, close, volume, EMPTY_INDICATORS);
+        }
+
+        public Bar1M(String timestamp, double open, double high, double low, double close, long volume, double[] indicators) {
             this.timestamp = timestamp;
             this.open = open;
             this.high = high;
             this.low = low;
             this.close = close;
             this.volume = volume;
+            this.indicators = (indicators != null) ? indicators.clone() : EMPTY_INDICATORS;
         }
     }
 
     private final Bar1M[] dataStream;
     private final String contractSymbol;
-    private final int lookback5mBars;
+    private final ChartSet chartSet;
     private final int stateDim;
     private final int contracts;
+    private final BracketConfig bracketConfig;
 
     private int current1mIdx;
     private int currentPosition;
     private double entryPrice;
     private String entryTimestamp = "";
+    private double activeStopDistance;
+    private double activeTargetDistance;
 
     // Anti-cascade consecutive stop-loss cooldown state
     private int consecutiveLossSide = POSITION_FLAT;
@@ -86,15 +104,14 @@ public class RiskManagedMultiTimeframeMarketEnv {
     private int episodeStepsTaken = 0;
     private boolean quietLogging = false;
 
-    // Configurable Risk, Frictional Drag & Operational Guardrails
+    // Configurable Frictional Drag
     private final double slippagePoints;
-    private final double stopLossPoints;
-    private final double takeProfitPoints;
 
     public RiskManagedMultiTimeframeMarketEnv(Bar1M[] dataStream, int lookback5mBars, double slippagePoints,
                                               double stopLossPoints, double takeProfitPoints, double contractMultiplier,
                                               double profitTargetDollars, double maxDrawdownDollars) {
-        this(dataStream, "NQ=F", lookback5mBars, slippagePoints, stopLossPoints, takeProfitPoints,
+        this(dataStream, "NQ=F", lookback5mBars, ChartSet.DEFAULT_LOOKBACK_30M, slippagePoints,
+                BracketConfig.fixed(stopLossPoints, takeProfitPoints),
                 contractMultiplier, profitTargetDollars, maxDrawdownDollars, 1);
     }
 
@@ -102,7 +119,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
                                               double slippagePoints, double stopLossPoints, double takeProfitPoints,
                                               double contractMultiplier, double profitTargetDollars,
                                               double maxDrawdownDollars) {
-        this(dataStream, contractSymbol, lookback5mBars, slippagePoints, stopLossPoints, takeProfitPoints,
+        this(dataStream, contractSymbol, lookback5mBars, ChartSet.DEFAULT_LOOKBACK_30M, slippagePoints,
+                BracketConfig.fixed(stopLossPoints, takeProfitPoints),
                 contractMultiplier, profitTargetDollars, maxDrawdownDollars, 1);
     }
 
@@ -110,14 +128,22 @@ public class RiskManagedMultiTimeframeMarketEnv {
                                               double slippagePoints, double stopLossPoints, double takeProfitPoints,
                                               double contractMultiplier, double profitTargetDollars,
                                               double maxDrawdownDollars, int contracts) {
+        this(dataStream, contractSymbol, lookback5mBars, ChartSet.DEFAULT_LOOKBACK_30M, slippagePoints,
+                BracketConfig.fixed(stopLossPoints, takeProfitPoints),
+                contractMultiplier, profitTargetDollars, maxDrawdownDollars, contracts);
+    }
+
+    public RiskManagedMultiTimeframeMarketEnv(Bar1M[] dataStream, String contractSymbol,
+                                              int lookback5mBars, int lookback30mBars,
+                                              double slippagePoints, BracketConfig bracketConfig,
+                                              double contractMultiplier, double profitTargetDollars,
+                                              double maxDrawdownDollars, int contracts) {
         this.dataStream = dataStream;
         this.contractSymbol = (contractSymbol != null && !contractSymbol.isBlank()) ? contractSymbol : "NQ=F";
-        this.lookback5mBars = lookback5mBars;
-        // 16 OHLC features (4 x 4) + currentPosition + consecutiveLossSide + normalized cooldownRemaining = 19
-        this.stateDim = (lookback5mBars * 4) + 3;
+        this.chartSet = new ChartSet(lookback5mBars, lookback30mBars);
+        this.stateDim = this.chartSet.getStateDim();
         this.slippagePoints = slippagePoints;
-        this.stopLossPoints = stopLossPoints;
-        this.takeProfitPoints = takeProfitPoints;
+        this.bracketConfig = (bracketConfig != null) ? bracketConfig : BracketConfig.defaults();
         this.contracts = Math.max(1, contracts);
         reset();
     }
@@ -135,12 +161,24 @@ public class RiskManagedMultiTimeframeMarketEnv {
         return this.stateDim;
     }
 
+    public ChartSet getChartSet() {
+        return this.chartSet;
+    }
+
+    public BracketConfig getBracketConfig() {
+        return this.bracketConfig;
+    }
+
     public int getContracts() {
         return this.contracts;
     }
 
     public int getCurrentBarIndex() {
         return this.current1mIdx;
+    }
+
+    public int getRequiredWarmup1mBars() {
+        return this.chartSet.getRequiredWarmup1mBars();
     }
 
     public String getCurrentBarTimestamp() {
@@ -153,50 +191,64 @@ public class RiskManagedMultiTimeframeMarketEnv {
         this.currentPosition = POSITION_FLAT;
         this.entryPrice = 0.0;
         this.entryTimestamp = "";
+        this.activeStopDistance = 0.0;
+        this.activeTargetDistance = 0.0;
         this.consecutiveLossSide = POSITION_FLAT;
         this.consecutiveLossCount = 0;
         this.cooldownMacroBarsRemaining = 0;
     }
 
+    private int alignTo5mCloseBoundary(int candidateIdx, int minIdx, int maxIdx) {
+        int clamped = Math.min(maxIdx, Math.max(minIdx, candidateIdx));
+        for (int idx = clamped; idx <= maxIdx; idx++) {
+            if (dataStream[idx] != null && chartSet.chart5m().timeframe().isIntradayCloseBoundary(dataStream[idx].timestamp)) {
+                return idx;
+            }
+        }
+        return clamped;
+    }
+
     /**
-     * Deterministic reset starting from the earliest valid lookback index.
+     * Deterministic reset starting from the earliest valid warmup index aligned to a 5m close.
      */
     public double[] reset() {
         this.activeWindowEndIdx = dataStream.length;
         this.activeMaxEpisodeSteps = -1;
         this.episodeStepsTaken = 0;
-        this.current1mIdx = (lookback5mBars * 5) - 1;
+        int minStart = Math.min(dataStream.length - 1, getRequiredWarmup1mBars());
+        this.current1mIdx = alignTo5mCloseBoundary(minStart, minStart, dataStream.length - 1);
         resetEpisodeState();
+        this.chartSet.syncToBarIndex(dataStream, this.current1mIdx);
         return getObservation();
     }
 
     /**
-     * Randomized reset starting at a random bar index while guaranteeing at least
+     * Randomized reset starting at a random 5m boundary while guaranteeing at least
      * minRemainingBars of forward market data for the episode.
      */
     public double[] resetRandom(int minRemainingBars) {
         this.activeWindowEndIdx = dataStream.length;
         this.activeMaxEpisodeSteps = -1;
         this.episodeStepsTaken = 0;
-        int minStartIdx = (lookback5mBars * 5) - 1;
+        int minStartIdx = getRequiredWarmup1mBars();
         int maxStartIdx = dataStream.length - Math.max(minRemainingBars, 100);
 
         if (maxStartIdx <= minStartIdx) {
             return reset();
         }
 
-        this.current1mIdx = ThreadLocalRandom.current().nextInt(minStartIdx, maxStartIdx + 1);
+        int rawPick = ThreadLocalRandom.current().nextInt(minStartIdx, maxStartIdx + 1);
+        this.current1mIdx = alignTo5mCloseBoundary(rawPick, minStartIdx, maxStartIdx);
         resetEpisodeState();
+        this.chartSet.syncToBarIndex(dataStream, this.current1mIdx);
         return getObservation();
     }
 
     /**
      * Resets the environment strictly within the bounds of a WindowSpec.
-     * Deterministic windows begin at spec.start1mIdx(); stochastic training windows
-     * pick a uniform random offset inside [start1mIdx, end1mIdx - minForward1m].
      */
     public double[] reset(WindowSpec spec) {
-        int minLookbackIdx = (lookback5mBars * 5) - 1;
+        int minLookbackIdx = getRequiredWarmup1mBars();
         int effectiveStart = Math.max(minLookbackIdx, spec.start1mIdx());
         int effectiveEnd = Math.min(dataStream.length, spec.end1mIdx());
 
@@ -206,7 +258,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
         resetEpisodeState();
 
         if (spec.deterministic()) {
-            this.current1mIdx = effectiveStart;
+            this.current1mIdx = alignTo5mCloseBoundary(effectiveStart, effectiveStart, effectiveEnd - 1);
+            this.chartSet.syncToBarIndex(dataStream, this.current1mIdx);
             return getObservation();
         }
 
@@ -214,18 +267,18 @@ public class RiskManagedMultiTimeframeMarketEnv {
         int maxStartIdx = effectiveEnd - minForward1m;
 
         if (maxStartIdx <= effectiveStart) {
-            this.current1mIdx = effectiveStart;
+            this.current1mIdx = alignTo5mCloseBoundary(effectiveStart, effectiveStart, effectiveEnd - 1);
         } else {
-            this.current1mIdx = ThreadLocalRandom.current().nextInt(effectiveStart, maxStartIdx + 1);
+            int rawPick = ThreadLocalRandom.current().nextInt(effectiveStart, maxStartIdx + 1);
+            this.current1mIdx = alignTo5mCloseBoundary(rawPick, effectiveStart, maxStartIdx);
         }
+        this.chartSet.syncToBarIndex(dataStream, this.current1mIdx);
         return getObservation();
     }
 
     /**
      * Force-closes any open position at the final bar's close price when an episode ends
      * so unrealized PnL is properly realized and counted in TradingStatsTracker.
-     *
-     * @return The net realized points of the flattened trade (0.0 if already flat).
      */
     public double flattenOpenPosition() {
         if (currentPosition == POSITION_FLAT) {
@@ -257,7 +310,15 @@ public class RiskManagedMultiTimeframeMarketEnv {
         currentPosition = POSITION_FLAT;
         entryPrice = 0.0;
         entryTimestamp = "";
+        activeStopDistance = 0.0;
+        activeTargetDistance = 0.0;
         return netPoints;
+    }
+
+    private void lockEntryBrackets() {
+        double currentAtr = chartSet.latestAtr14();
+        this.activeStopDistance = bracketConfig.resolveStopDistance(currentAtr);
+        this.activeTargetDistance = bracketConfig.resolveTargetDistance(currentAtr);
     }
 
     private void updateCascadeCooldownOnClose(int closedPositionSide, double netPnLPoints, ExitReason reason) {
@@ -307,8 +368,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
     }
 
     /**
-     * Advances the market by 5 minutes while actively tracking 1-minute risk
-     * thresholds, 15:50 ET MOC EOD auto-flatten, anti-cascade cooldowns, and trade accounting.
+     * Advances the market by 5 minutes while tracking 1-minute risk brackets,
+     * 15:50 ET MOC EOD auto-flatten, anti-cascade cooldowns, and virtual chart updates.
      */
     public StepResult step5M(int action) {
         if (cooldownMacroBarsRemaining > 0) {
@@ -340,9 +401,10 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_LONG;
                     entryPrice = startingPrice;
                     entryTimestamp = boundaryBar.timestamp;
+                    lockEntryBrackets();
                     transactionalCost = slippagePoints;
-                        System.out.printf("[TRADE OPEN] Opened LONG (%d) at %.2f (Bar Index: %d)%n",
-                                contracts, entryPrice, current1mIdx);
+                        System.out.printf("[TRADE OPEN] Opened LONG (%d) at %.2f (SL: %.2f | TP: %.2f | Bar Index: %d)%n",
+                                contracts, entryPrice, activeStopDistance, activeTargetDistance, current1mIdx);
                 }
             } else if (currentPosition == POSITION_SHORT) {
                 TradeRecord trade = new TradeRecord(
@@ -366,6 +428,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
                 currentPosition = POSITION_FLAT;
                 entryPrice = 0.0;
                 entryTimestamp = "";
+                activeStopDistance = 0.0;
+                activeTargetDistance = 0.0;
                 transactionalCost = slippagePoints;
             }
         } else if (action == ACTION_SELL) {
@@ -378,9 +442,10 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_SHORT;
                     entryPrice = startingPrice;
                     entryTimestamp = boundaryBar.timestamp;
+                    lockEntryBrackets();
                     transactionalCost = slippagePoints;
-                        System.out.printf("[TRADE OPEN] Opened SHORT (%d) at %.2f (Bar Index: %d)%n",
-                                contracts, entryPrice, current1mIdx);
+                        System.out.printf("[TRADE OPEN] Opened SHORT (%d) at %.2f (SL: %.2f | TP: %.2f | Bar Index: %d)%n",
+                                contracts, entryPrice, activeStopDistance, activeTargetDistance, current1mIdx);
                 }
             } else if (currentPosition == POSITION_LONG) {
                 TradeRecord trade = new TradeRecord(
@@ -404,6 +469,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
                 currentPosition = POSITION_FLAT;
                 entryPrice = 0.0;
                 entryTimestamp = "";
+                activeStopDistance = 0.0;
+                activeTargetDistance = 0.0;
                 transactionalCost = slippagePoints;
             }
         }
@@ -426,6 +493,7 @@ public class RiskManagedMultiTimeframeMarketEnv {
             double prev1mClose = dataStream[current1mIdx].close;
             current1mIdx++;
             Bar1M currentBar = dataStream[current1mIdx];
+            chartSet.ingestMinuteBar(currentBar);
             LocalTime barNyTime = getNyLocalTime(currentBar.timestamp);
 
             if (currentPosition == POSITION_LONG) {
@@ -447,9 +515,11 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_FLAT;
                     entryPrice = 0.0;
                     entryTimestamp = "";
+                    activeStopDistance = 0.0;
+                    activeTargetDistance = 0.0;
                     structuralStopTriggered = true;
-                } else if (currentBar.low <= entryPrice - stopLossPoints) {
-                    double executionPrice = entryPrice - stopLossPoints;
+                } else if (currentBar.low <= entryPrice - activeStopDistance) {
+                    double executionPrice = entryPrice - activeStopDistance;
                     TradeRecord trade = new TradeRecord(
                             TradeSide.LONG,
                             contracts,
@@ -472,9 +542,11 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_FLAT;
                     entryPrice = 0.0;
                     entryTimestamp = "";
+                    activeStopDistance = 0.0;
+                    activeTargetDistance = 0.0;
                     structuralStopTriggered = true;
-                } else if (currentBar.high >= entryPrice + takeProfitPoints) {
-                    double executionPrice = entryPrice + takeProfitPoints;
+                } else if (currentBar.high >= entryPrice + activeTargetDistance) {
+                    double executionPrice = entryPrice + activeTargetDistance;
                     TradeRecord trade = new TradeRecord(
                             TradeSide.LONG,
                             contracts,
@@ -497,6 +569,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_FLAT;
                     entryPrice = 0.0;
                     entryTimestamp = "";
+                    activeStopDistance = 0.0;
+                    activeTargetDistance = 0.0;
                     structuralStopTriggered = true;
                 } else {
                     accumulatedReward += (currentBar.close - prev1mClose);
@@ -520,9 +594,11 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_FLAT;
                     entryPrice = 0.0;
                     entryTimestamp = "";
+                    activeStopDistance = 0.0;
+                    activeTargetDistance = 0.0;
                     structuralStopTriggered = true;
-                } else if (currentBar.high >= entryPrice + stopLossPoints) {
-                    double executionPrice = entryPrice + stopLossPoints;
+                } else if (currentBar.high >= entryPrice + activeStopDistance) {
+                    double executionPrice = entryPrice + activeStopDistance;
                     TradeRecord trade = new TradeRecord(
                             TradeSide.SHORT,
                             contracts,
@@ -545,9 +621,11 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_FLAT;
                     entryPrice = 0.0;
                     entryTimestamp = "";
+                    activeStopDistance = 0.0;
+                    activeTargetDistance = 0.0;
                     structuralStopTriggered = true;
-                } else if (currentBar.low <= entryPrice - takeProfitPoints) {
-                    double executionPrice = entryPrice - takeProfitPoints;
+                } else if (currentBar.low <= entryPrice - activeTargetDistance) {
+                    double executionPrice = entryPrice - activeTargetDistance;
                     TradeRecord trade = new TradeRecord(
                             TradeSide.SHORT,
                             contracts,
@@ -570,6 +648,8 @@ public class RiskManagedMultiTimeframeMarketEnv {
                     currentPosition = POSITION_FLAT;
                     entryPrice = 0.0;
                     entryTimestamp = "";
+                    activeStopDistance = 0.0;
+                    activeTargetDistance = 0.0;
                     structuralStopTriggered = true;
                 } else {
                     accumulatedReward += (prev1mClose - currentBar.close);
@@ -581,7 +661,11 @@ public class RiskManagedMultiTimeframeMarketEnv {
             if (structuralStopTriggered) {
                 // Fast-forward index to the end of this 5-minute block to maintain alignment
                 int remainingMinutes = 4 - i;
-                current1mIdx = Math.min(upperBoundIdx - 1, current1mIdx + remainingMinutes);
+                int targetIdx = Math.min(upperBoundIdx - 1, current1mIdx + remainingMinutes);
+                while (current1mIdx < targetIdx) {
+                    current1mIdx++;
+                    chartSet.ingestMinuteBar(dataStream[current1mIdx]);
+                }
                 break;
             }
         }
@@ -596,39 +680,9 @@ public class RiskManagedMultiTimeframeMarketEnv {
     }
 
     private double[] getObservation() {
-        double[] obs = new double[stateDim];
-        double currentBasePrice = dataStream[current1mIdx].close;
-        int obsPtr = 0;
-
-        for (int b = lookback5mBars - 1; b >= 0; b--) {
-            int end1mOffset = current1mIdx - (b * 5);
-            int start1mOffset = end1mOffset - 4;
-
-            double open5m = dataStream[start1mOffset].open;
-            double close5m = dataStream[end1mOffset].close;
-            double high5m = Double.MIN_VALUE;
-            double low5m = Double.MAX_VALUE;
-
-            for (int i = start1mOffset; i <= end1mOffset; i++) {
-                if (dataStream[i].high > high5m)
-                    high5m = dataStream[i].high;
-                if (dataStream[i].low < low5m)
-                    low5m = dataStream[i].low;
-            }
-
-            obs[obsPtr++] = (open5m - currentBasePrice) / 20.0;
-            obs[obsPtr++] = (high5m - currentBasePrice) / 20.0;
-            obs[obsPtr++] = (low5m - currentBasePrice) / 20.0;
-            obs[obsPtr++] = (close5m - currentBasePrice) / 20.0;
-        }
-
-        double activeCooldownSide = (cooldownMacroBarsRemaining > 0) ? (double) consecutiveLossSide : 0.0;
+        int activeCooldownSide = (cooldownMacroBarsRemaining > 0) ? consecutiveLossSide : 0;
         double normalizedCooldownRem = (double) cooldownMacroBarsRemaining / (double) CASCADE_COOLDOWN_MACRO_BARS;
-
-        obs[obsPtr++] = (double) currentPosition;
-        obs[obsPtr++] = activeCooldownSide;
-        obs[obsPtr]   = normalizedCooldownRem;
-        return obs;
+        return chartSet.buildObservation(currentPosition, activeCooldownSide, normalizedCooldownRem);
     }
 
     public static class StepResult {
