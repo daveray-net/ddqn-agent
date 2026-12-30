@@ -649,9 +649,9 @@ public final class TrainingDashboardUtil {
                     .card-title { font-size: 13px; font-weight: 600; color: #f1f5f9; margin-bottom: 5px; }
                     .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #94a3b8; margin-bottom: 6px; }
                     .legend span { display: inline-flex; align-items: center; gap: 5px; }
-                    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
-                    .chart-svg { width: 100%; height: auto; display: block; }
-                    table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
+                    .dot { width: 8px; height: 8px; border-radius: 50%%; display: inline-block; }
+                    .chart-svg { width: 100%%; height: auto; display: block; }
+                    table { width: 100%%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
                     th { text-align: left; color: #94a3b8; font-weight: 600; border-bottom: 1px solid #1e293b; padding: 5px 6px; }
                     td { padding: 5px 6px; border-bottom: 1px solid #0f172a; }
                     .pos { color: #4ade80; font-weight: 600; }
