@@ -22,10 +22,10 @@ RUN microdnf update --setopt install_weak_deps=0 -y \
     iproute \
     less \
     && microdnf clean all \
-    && curl -LO https://dlcdn.apache.org/maven/maven-3/3.10.2/binaries/apache-maven-3.10.2-bin.tar.gz \
-    && tar -xvf apache-maven-3.10.2-bin.tar.gz -C /usr/share \
-    && ln -sf /usr/share/apache-maven-3.10.0/bin/mvn /usr/bin/mvn \
-    && rm -f apache-maven-3.10.0-bin.tar.gz \
+    && curl -LO https://dlcdn.apache.org/maven/maven-3/3.10.3/binaries/apache-maven-3.10.3-bin.tar.gz \
+    && tar -xvf apache-maven-3.10.3-bin.tar.gz -C /usr/share \
+    && ln -sf /usr/share/apache-maven-3.10.3/bin/mvn /usr/bin/mvn \
+    && rm -f apache-maven-3.10.3-bin.tar.gz \
     && rpm -ivh https://mirror.stream.centos.org/9-stream/BaseOS/aarch64/os/Packages/tree-1.8.0-10.el9.aarch64.rpm \
     && rm -rf /var/cache/yum /var/cache/dnf /var/lib/rpm/__db* \
     && find /var/log -type f -delete \

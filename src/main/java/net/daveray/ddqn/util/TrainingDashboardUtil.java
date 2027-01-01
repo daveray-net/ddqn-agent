@@ -21,10 +21,12 @@ import net.daveray.ddqn.net.NetworkArchitecture;
 import net.daveray.ddqn.net.RainbowIQNNetwork;
 import net.daveray.ddqn.util.CalibrationPlotterUtil.LedgerStats;
 import net.daveray.ddqn.util.CalibrationPlotterUtil.MilestonePoint;
+import net.daveray.ddqn.util.TradeAnalyticsUtil.DetailedStats;
 
 /**
- * Comprehensive 289-Feature Training, Walk-Forward Refit, Shadow A/B & Weight Health Dashboard.
- * Reuses CalibrationPlotterUtil ledger/log parsers and OfflineWeightInspector binary diagnostics.
+ * Comprehensive 289-Feature Training, Walk-Forward Refit, Shadow A/B, Risk Analytics & Weight Health Dashboard.
+ * Reuses CalibrationPlotterUtil ledger/log parsers, TradeAnalyticsUtil risk/session analytics,
+ * and OfflineWeightInspector binary diagnostics.
  */
 public final class TrainingDashboardUtil {
 
@@ -111,7 +113,10 @@ public final class TrainingDashboardUtil {
             foldValStats.add(CalibrationPlotterUtil.parseTradeLedger(logsDir.resolve("calib_fold_" + f + "_val_trades.tsv")));
         }
 
-        LedgerStats refitStats = CalibrationPlotterUtil.parseTradeLedger(logsDir.resolve("calibrated_refit_trades.tsv"));
+        Path refitLedger = logsDir.resolve("calibrated_refit_trades.tsv");
+        LedgerStats refitStats = CalibrationPlotterUtil.parseTradeLedger(refitLedger);
+        DetailedStats refitDetailed = TradeAnalyticsUtil.analyze(refitLedger);
+
         LedgerStats weekendRefitStats = CalibrationPlotterUtil.parseTradeLedger(logsDir.resolve("weekend_refit_train_trades.tsv"));
         LedgerStats shadowIncumbent = CalibrationPlotterUtil.parseTradeLedger(logsDir.resolve("shadow_incumbent_trades.tsv"));
         LedgerStats shadowCandidate = CalibrationPlotterUtil.parseTradeLedger(logsDir.resolve("shadow_candidate_trades.tsv"));
@@ -131,11 +136,16 @@ public final class TrainingDashboardUtil {
         String valFoldsSvg = buildMultiFoldValSvg(foldValStats);
         String shadowSvg = buildShadowComparisonSvg(shadowIncumbent, shadowCandidate);
 
+        String perGameSvg = refitDetailed.perGameSvg();
+        String dailyPnLSvg = refitDetailed.dailyPnLSvg();
+        String winLossSvg = refitDetailed.winLossSvg();
+
         String html = buildHtml(
                 logsDir, dataDir, optimalUpdates, bestMeanScore,
-                refitStats, weekendRefitStats, shadowIncumbent, shadowCandidate, liveStats,
+                refitStats, refitDetailed, weekendRefitStats, shadowIncumbent, shadowCandidate, liveStats,
                 foldValStats, checkpoints, refitDecisions,
-                stage1Svg, stage2Svg, longShortSvg, valFoldsSvg, shadowSvg
+                stage1Svg, stage2Svg, longShortSvg, valFoldsSvg, shadowSvg,
+                perGameSvg, dailyPnLSvg, winLossSvg
         );
 
         if (outHtml.getParent() != null) {
@@ -563,12 +573,13 @@ public final class TrainingDashboardUtil {
     // --- HTML RENDERER ---
 
     private static String buildHtml(Path logsDir, Path dataDir, int optimalUpdates, double bestMeanScore,
-                                    LedgerStats refitStats, LedgerStats weekendStats,
+                                    LedgerStats refitStats, DetailedStats det, LedgerStats weekendStats,
                                     LedgerStats shadowInc, LedgerStats shadowCand, LedgerStats liveStats,
                                     List<LedgerStats> foldValStats, List<WeightHealthSummary> checkpoints,
                                     List<String> refitDecisions,
                                     String stage1Svg, String stage2Svg, String longShortSvg,
-                                    String valFoldsSvg, String shadowSvg) {
+                                    String valFoldsSvg, String shadowSvg,
+                                    String perGameSvg, String dailyPnLSvg, String winLossSvg) {
 
         StringBuilder stageRows = new StringBuilder();
         Map<String, LedgerStats> stages = new LinkedHashMap<>();
@@ -601,7 +612,7 @@ public final class TrainingDashboardUtil {
                         ? "<span class=\"badge-ok\">HEALTHY</span>"
                         : "<span class=\"badge-warn\">NaN/Inf</span>";
                 weightRows.append(String.format(Locale.US,
-                        "<tr><td>%s</td><td>%,d</td><td>%d</td><td>%.4f</td><td>%d / 64</td><td>%d / %d</td><td>%.4f &nbsp;%s</td></tr>%n",
+                        "<tr><td><code>%s</code></td><td>%,d</td><td>%d</td><td>%.4f</td><td>%d / 64</td><td>%d / %d</td><td>%.4f &nbsp;%s</td></tr>%n",
                         escapeHtml(wh.fileName()), wh.globalStep(), wh.stateDim(),
                         wh.sharedWeightStd(), wh.sharedDeadRelus(),
                         wh.sharedZeroInputs(), wh.stateDim(), wh.meanNoisySigma(), healthBadge));
@@ -620,14 +631,15 @@ public final class TrainingDashboardUtil {
         String pnlColor = refitStats.netPnL() >= 0.0 ? "#4ade80" : "#f87171";
         String scoreColor = bestMeanScore >= 0.0 ? "#4ade80" : "#fb923c";
         String gameColor = refitStats.gamesWon() >= refitStats.gamesLost() ? "#4ade80" : "#fb923c";
+        String sharpeColor = det.dailySharpe() >= 1.0 ? "#4ade80" : (det.dailySharpe() >= 0.0 ? "#facc15" : "#f87171");
 
-        return """
+        String template = """
                 <!DOCTYPE html>
                 <html lang="en">
                 <head>
                   <meta charset="UTF-8"/>
                   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-                  <title>Rainbow IQN (stateDim=289) Training &amp; Trading Telemetry</title>
+                  <title>Rainbow IQN (stateDim=289) Training, Risk &amp; Trading Telemetry</title>
                   <style>
                     * { box-sizing: border-box; margin: 0; padding: 0; }
                     body {
@@ -639,19 +651,23 @@ public final class TrainingDashboardUtil {
                     .header { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 12px; }
                     .header h1 { font-size: 18px; color: #38bdf8; font-weight: 700; }
                     .header .meta { font-size: 11px; color: #94a3b8; }
-                    .kpi-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; margin-bottom: 12px; }
+                    .kpi-grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 8px; margin-bottom: 12px; }
                     .kpi-card { background: #111827; border: 1px solid #1e293b; border-radius: 8px; padding: 8px 10px; }
                     .kpi-label { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; margin-bottom: 2px; }
-                    .kpi-val { font-size: 15px; font-weight: 700; }
+                    .kpi-val { font-size: 14.5px; font-weight: 700; }
                     .kpi-sub { font-size: 9.5px; color: #64748b; margin-top: 2px; }
                     .charts-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 12px; }
                     .card { background: #111827; border: 1px solid #1e293b; border-radius: 10px; padding: 11px 14px; }
                     .card-title { font-size: 13px; font-weight: 600; color: #f1f5f9; margin-bottom: 5px; }
                     .legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 11px; color: #94a3b8; margin-bottom: 6px; }
                     .legend span { display: inline-flex; align-items: center; gap: 5px; }
-                    .dot { width: 8px; height: 8px; border-radius: 50%%; display: inline-block; }
-                    .chart-svg { width: 100%%; height: auto; display: block; }
-                    table { width: 100%%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
+                    .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+                    .chart-svg { width: 100%; height: auto; display: block; }
+                    .stat-pills { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+                    .pill { background: #0f172a; border: 1px solid #1e293b; border-radius: 6px; padding: 6px 8px; }
+                    .pill-k { font-size: 9.5px; color: #94a3b8; text-transform: uppercase; }
+                    .pill-v { font-size: 12.5px; font-weight: 700; color: #f8fafc; margin-top: 1px; }
+                    table { width: 100%; border-collapse: collapse; font-size: 11.5px; margin-top: 6px; }
                     th { text-align: left; color: #94a3b8; font-weight: 600; border-bottom: 1px solid #1e293b; padding: 5px 6px; }
                     td { padding: 5px 6px; border-bottom: 1px solid #0f172a; }
                     .pos { color: #4ade80; font-weight: 600; }
@@ -660,53 +676,58 @@ public final class TrainingDashboardUtil {
                     .badge-warn { background: rgba(248, 113, 113, 0.15); color: #f87171; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; }
                     .log-box { margin-top: 8px; background: #090d16; border: 1px solid #1e293b; border-radius: 6px; padding: 7px 10px; font-family: monospace; font-size: 10.5px; color: #cbd5e1; max-height: 110px; overflow-y: auto; }
                     .log-line { margin-bottom: 3px; }
-                    @media (max-width: 1100px) {
-                      .kpi-grid { grid-template-columns: repeat(3, 1fr); }
+                    @media (max-width: 1200px) {
+                      .kpi-grid { grid-template-columns: repeat(4, 1fr); }
                       .charts-grid { grid-template-columns: 1fr; }
                     }
                   </style>
                 </head>
                 <body>
                   <div class="header">
-                    <h1>Rainbow IQN (stateDim=289) Calibration, Shadow A/B &amp; Live Telemetry</h1>
-                    <div class="meta">Logs: %s &nbsp;|&nbsp; Data: %s</div>
+                    <h1>Rainbow IQN (stateDim=289) Calibration, Risk Analytics &amp; Live Telemetry</h1>
+                    <div class="meta">Logs: __LOGS_DIR__ &nbsp;|&nbsp; Data: __DATA_DIR__</div>
                   </div>
 
                   <div class="kpi-grid">
                     <div class="kpi-card">
                       <div class="kpi-label">Optimal Budget S*</div>
-                      <div class="kpi-val" style="color:#c084fc;">%,d upd</div>
+                      <div class="kpi-val" style="color:#c084fc;">__OPT_UPDATES__ upd</div>
                       <div class="kpi-sub">3-Fold CV Peak</div>
                     </div>
                     <div class="kpi-card">
                       <div class="kpi-label">Best Mean Val Score</div>
-                      <div class="kpi-val" style="color:%s;">%+.2f</div>
+                      <div class="kpi-val" style="color:__SCORE_COLOR__;">__BEST_SCORE__</div>
                       <div class="kpi-sub">Stage 1 OOS Mean</div>
                     </div>
                     <div class="kpi-card">
                       <div class="kpi-label">Games (+$4k / -$1k)</div>
-                      <div class="kpi-val" style="color:%s;">%dW / %dL</div>
-                      <div class="kpi-sub">Pass Rate: %.1f%%</div>
+                      <div class="kpi-val" style="color:__GAME_COLOR__;">__GAMES_WL__</div>
+                      <div class="kpi-sub">Pass Rate: __PASS_RATE__</div>
                     </div>
                     <div class="kpi-card">
                       <div class="kpi-label">Per-Game Trailing DD</div>
-                      <div class="kpi-val" style="color:#f87171;">$%.2f</div>
-                      <div class="kpi-sub">Raw Cum DD: $%.2f</div>
+                      <div class="kpi-val" style="color:#f87171;">__PER_GAME_DD__</div>
+                      <div class="kpi-sub">Raw Cum DD: __RAW_CUM_DD__</div>
                     </div>
                     <div class="kpi-card">
                       <div class="kpi-label">Stage 2 Net PnL</div>
-                      <div class="kpi-val" style="color:%s;">$%+.2f</div>
-                      <div class="kpi-sub">Across %,d trades</div>
+                      <div class="kpi-val" style="color:__PNL_COLOR__;">__NET_PNL__</div>
+                      <div class="kpi-sub">Across __TOTAL_TRADES__ trades</div>
+                    </div>
+                    <div class="kpi-card">
+                      <div class="kpi-label">Sharpe / Sortino</div>
+                      <div class="kpi-val" style="color:__SHARPE_COLOR__;">__SHARPE_SORTINO__</div>
+                      <div class="kpi-sub">Annualized Daily</div>
                     </div>
                     <div class="kpi-card">
                       <div class="kpi-label">Profit Factor / WR</div>
-                      <div class="kpi-val" style="color:#4ade80;">%.2f (%.1f%%)</div>
-                      <div class="kpi-sub">Initial Refit</div>
+                      <div class="kpi-val" style="color:#4ade80;">__PF_WR__</div>
+                      <div class="kpi-sub">Exp: __EXPECTANCY__/tr</div>
                     </div>
                     <div class="kpi-card">
                       <div class="kpi-label">Live Trades (NQ=F)</div>
-                      <div class="kpi-val" style="color:#f8fafc;">%d tr</div>
-                      <div class="kpi-sub">Net: $%+.2f</div>
+                      <div class="kpi-val" style="color:#38bdf8;">__LIVE_COUNT__ tr</div>
+                      <div class="kpi-sub">Net: __LIVE_PNL__</div>
                     </div>
                   </div>
 
@@ -720,7 +741,7 @@ public final class TrainingDashboardUtil {
                         <span><i class="dot" style="background:#4ade80;"></i>Mean Composite</span>
                         <span><i class="dot" style="background:#fb923c;"></i>Optimal S*</span>
                       </div>
-                      %s
+                      __STAGE1_SVG__
                     </div>
 
                     <div class="card">
@@ -729,16 +750,53 @@ public final class TrainingDashboardUtil {
                         <span><i class="dot" style="background:#4ade80;"></i>Cumulative Multi-Game PnL ($)</span>
                         <span><i class="dot" style="background:#f87171;"></i>Active Game Trailing DD ($)</span>
                       </div>
-                      %s
+                      __STAGE2_SVG__
+                    </div>
+
+                    <div class="card">
+                      <div class="card-title">Per-Game Outcomes (+$4k Target) &amp; Peak Trailing Drawdown</div>
+                      <div class="legend">
+                        <span><i class="dot" style="background:#4ade80;"></i>Passed Game (+$4k)</span>
+                        <span><i class="dot" style="background:#f87171;"></i>Breached Game (-$1k)</span>
+                        <span><i class="dot" style="background:#38bdf8;"></i>Active Game</span>
+                        <span><i class="dot" style="background:#fb923c;"></i>Peak Trailing DD</span>
+                      </div>
+                      __PER_GAME_SVG__
+                    </div>
+
+                    <div class="card">
+                      <div class="card-title">Daily Net PnL Distribution (Stage 2 Refit)</div>
+                      <div class="legend">
+                        <span><i class="dot" style="background:#4ade80;"></i>Winning Days (__WIN_DAYS__/__TOT_DAYS__)</span>
+                        <span><i class="dot" style="background:#f87171;"></i>Losing Days</span>
+                        <span>Best: __BEST_DAY__ &nbsp;|&nbsp; Worst: __WORST_DAY__</span>
+                      </div>
+                      __DAILY_PNL_SVG__
+                    </div>
+
+                    <div class="card">
+                      <div class="card-title">Win vs. Loss Asymmetry &amp; Session Breakdown</div>
+                      <div class="legend">
+                        <span><i class="dot" style="background:#4ade80;"></i>Winning Trades</span>
+                        <span><i class="dot" style="background:#f87171;"></i>Losing Trades</span>
+                        <span>Payoff Ratio: __PAYOFF_RATIO__x</span>
+                      </div>
+                      __WIN_LOSS_SVG__
+                      <div class="stat-pills">
+                        <div class="pill"><div class="pill-k">RTH (09:30-16:00 ET)</div><div class="pill-v">__RTH_SUMMARY__</div></div>
+                        <div class="pill"><div class="pill-k">Globex Overnight</div><div class="pill-v">__GLOBEX_SUMMARY__</div></div>
+                        <div class="pill"><div class="pill-k">Avg Win / Avg Loss</div><div class="pill-v">__AVG_WL__</div></div>
+                        <div class="pill"><div class="pill-k">Max Win / Loss Streak</div><div class="pill-v">__STREAKS__</div></div>
+                      </div>
                     </div>
 
                     <div class="card">
                       <div class="card-title">Long vs. Short Cumulative PnL Divergence (Stage 2)</div>
                       <div class="legend">
-                        <span><i class="dot" style="background:#38bdf8;"></i>Long (%d tr | %.1f%% WR | $%+.2f)</span>
-                        <span><i class="dot" style="background:#f472b6;"></i>Short (%d tr | %.1f%% WR | $%+.2f)</span>
+                        <span><i class="dot" style="background:#38bdf8;"></i>Long (__LONG_LEGEND__)</span>
+                        <span><i class="dot" style="background:#f472b6;"></i>Short (__SHORT_LEGEND__)</span>
                       </div>
-                      %s
+                      __LONG_SHORT_SVG__
                     </div>
 
                     <div class="card">
@@ -748,40 +806,38 @@ public final class TrainingDashboardUtil {
                         <span><i class="dot" style="background:#c084fc;"></i>Fold 2 Val</span>
                         <span><i class="dot" style="background:#facc15;"></i>Fold 3 Val</span>
                       </div>
-                      %s
-                    </div>
-                  </div>
-
-                  <div class="charts-grid">
-                    <div class="card">
-                      <div class="card-title">Stage-by-Stage Trading Performance Breakdown</div>
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Pipeline Stage</th>
-                            <th>Trades</th>
-                            <th>Net PnL</th>
-                            <th>PF</th>
-                            <th>Win %</th>
-                            <th>Max Game DD</th>
-                            <th>Topstep Games</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          %s
-                        </tbody>
-                      </table>
+                      __VAL_FOLDS_SVG__
                     </div>
 
                     <div class="card">
                       <div class="card-title">Shadow Holdout: Champion (Incumbent) vs. Challenger (Candidate)</div>
                       <div class="legend">
-                        <span><i class="dot" style="background:#94a3b8;"></i>Incumbent ($%+.2f | PF %.2f)</span>
-                        <span><i class="dot" style="background:#34d399;"></i>Candidate ($%+.2f | PF %.2f)</span>
+                        <span><i class="dot" style="background:#94a3b8;"></i>Incumbent (__INC_LEGEND__)</span>
+                        <span><i class="dot" style="background:#34d399;"></i>Candidate (__CAND_LEGEND__)</span>
                       </div>
-                      %s
-                      <div class="log-box">%s</div>
+                      __SHADOW_SVG__
+                      <div class="log-box">__DECISION_HTML__</div>
                     </div>
+                  </div>
+
+                  <div class="card" style="margin-bottom:12px;">
+                    <div class="card-title">Stage-by-Stage Trading Performance Breakdown</div>
+                    <table>
+                      <thead>
+                        <tr>
+                          <th>Pipeline Stage</th>
+                          <th>Trades</th>
+                          <th>Net PnL</th>
+                          <th>PF</th>
+                          <th>Win %</th>
+                          <th>Max Game DD</th>
+                          <th>Topstep Games</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        __STAGE_ROWS__
+                      </tbody>
+                    </table>
                   </div>
 
                   <div class="card">
@@ -799,31 +855,58 @@ public final class TrainingDashboardUtil {
                         </tr>
                       </thead>
                       <tbody>
-                        %s
+                        __WEIGHT_ROWS__
                       </tbody>
                     </table>
                   </div>
                 </body>
                 </html>
-                """.formatted(
-                escapeHtml(logsDir.toString()), escapeHtml(dataDir.toString()),
-                optimalUpdates,
-                scoreColor, bestMeanScore,
-                gameColor, refitStats.gamesWon(), refitStats.gamesLost(), refitStats.gamePassRate(),
-                refitStats.maxPerGameDrawdown(), refitStats.rawCumulativeDrawdown(),
-                pnlColor, refitStats.netPnL(), refitStats.totalTrades(),
-                refitStats.profitFactor(), refitStats.winRate(),
-                liveStats.totalTrades(), liveStats.netPnL(),
-                stage1Svg, stage2Svg,
-                refitStats.longTrades(), refitStats.longWinRate(), refitStats.longNetPnL(),
-                refitStats.shortTrades(), refitStats.shortWinRate(), refitStats.shortNetPnL(),
-                longShortSvg, valFoldsSvg,
-                stageRows,
-                shadowInc.netPnL(), shadowInc.profitFactor(),
-                shadowCand.netPnL(), shadowCand.profitFactor(),
-                shadowSvg, decisionHtml,
-                weightRows
-        );
+                """;
+
+        return template
+                .replace("__LOGS_DIR__", escapeHtml(logsDir.toString()))
+                .replace("__DATA_DIR__", escapeHtml(dataDir.toString()))
+                .replace("__OPT_UPDATES__", String.format(Locale.US, "%,d", optimalUpdates))
+                .replace("__SCORE_COLOR__", scoreColor)
+                .replace("__BEST_SCORE__", String.format(Locale.US, "%+.2f", bestMeanScore))
+                .replace("__GAME_COLOR__", gameColor)
+                .replace("__GAMES_WL__", String.format(Locale.US, "%dW / %dL", refitStats.gamesWon(), refitStats.gamesLost()))
+                .replace("__PASS_RATE__", String.format(Locale.US, "%.1f%%", refitStats.gamePassRate()))
+                .replace("__PER_GAME_DD__", String.format(Locale.US, "$%.2f", refitStats.maxPerGameDrawdown()))
+                .replace("__RAW_CUM_DD__", String.format(Locale.US, "$%.2f", refitStats.rawCumulativeDrawdown()))
+                .replace("__PNL_COLOR__", pnlColor)
+                .replace("__NET_PNL__", String.format(Locale.US, "$%+.2f", refitStats.netPnL()))
+                .replace("__TOTAL_TRADES__", String.format(Locale.US, "%,d", refitStats.totalTrades()))
+                .replace("__SHARPE_COLOR__", sharpeColor)
+                .replace("__SHARPE_SORTINO__", String.format(Locale.US, "%.2f / %.2f", det.dailySharpe(), det.dailySortino()))
+                .replace("__PF_WR__", String.format(Locale.US, "%.2f (%.1f%%)", refitStats.profitFactor(), refitStats.winRate()))
+                .replace("__EXPECTANCY__", String.format(Locale.US, "$%+.2f", det.expectancy()))
+                .replace("__LIVE_COUNT__", String.valueOf(liveStats.totalTrades()))
+                .replace("__LIVE_PNL__", String.format(Locale.US, "$%+.2f", liveStats.netPnL()))
+                .replace("__STAGE1_SVG__", stage1Svg)
+                .replace("__STAGE2_SVG__", stage2Svg)
+                .replace("__PER_GAME_SVG__", perGameSvg)
+                .replace("__DAILY_PNL_SVG__", dailyPnLSvg)
+                .replace("__WIN_DAYS__", String.valueOf(det.winningDays()))
+                .replace("__TOT_DAYS__", String.valueOf(det.totalDays()))
+                .replace("__BEST_DAY__", String.format(Locale.US, "$%+.0f", det.bestDayPnL()))
+                .replace("__WORST_DAY__", String.format(Locale.US, "$%+.0f", det.worstDayPnL()))
+                .replace("__WIN_LOSS_SVG__", winLossSvg)
+                .replace("__PAYOFF_RATIO__", String.format(Locale.US, "%.2f", det.payoffRatio()))
+                .replace("__RTH_SUMMARY__", String.format(Locale.US, "$%+.0f (%d tr | %.0f%%)", det.rthNetPnL(), det.rthTrades(), det.rthWinRate()))
+                .replace("__GLOBEX_SUMMARY__", String.format(Locale.US, "$%+.0f (%d tr | %.0f%%)", det.globexNetPnL(), det.globexTrades(), det.globexWinRate()))
+                .replace("__AVG_WL__", String.format(Locale.US, "$%.0f / -$%.0f", det.avgWin(), det.avgLoss()))
+                .replace("__STREAKS__", String.format(Locale.US, "%dW / %dL", det.maxConsecWins(), det.maxConsecLosses()))
+                .replace("__LONG_LEGEND__", String.format(Locale.US, "%d tr | %.1f%% WR | $%+.2f", refitStats.longTrades(), refitStats.longWinRate(), refitStats.longNetPnL()))
+                .replace("__SHORT_LEGEND__", String.format(Locale.US, "%d tr | %.1f%% WR | $%+.2f", refitStats.shortTrades(), refitStats.shortWinRate(), refitStats.shortNetPnL()))
+                .replace("__LONG_SHORT_SVG__", longShortSvg)
+                .replace("__VAL_FOLDS_SVG__", valFoldsSvg)
+                .replace("__INC_LEGEND__", String.format(Locale.US, "$%+.2f | PF %.2f", shadowInc.netPnL(), shadowInc.profitFactor()))
+                .replace("__CAND_LEGEND__", String.format(Locale.US, "$%+.2f | PF %.2f", shadowCand.netPnL(), shadowCand.profitFactor()))
+                .replace("__SHADOW_SVG__", shadowSvg)
+                .replace("__DECISION_HTML__", decisionHtml.toString())
+                .replace("__STAGE_ROWS__", stageRows.toString())
+                .replace("__WEIGHT_ROWS__", weightRows.toString());
     }
 
     private static String escapeHtml(String s) {
