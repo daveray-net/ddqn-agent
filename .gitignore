@@ -3,6 +3,7 @@ target/
 *.class
 *.jar
 *.war
+!local-maven-repo/**/*.jar
 
 # Model checkpoints & market datasets (archived separately)
 *.bin

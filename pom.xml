@@ -23,6 +23,19 @@
         <buildDate>${maven.build.timestamp}</buildDate>
     </properties>
 
+    <repositories>
+        <repository>
+            <id>local-project-repo</id>
+            <url>file://${project.basedir}/local-maven-repo</url>
+            <releases>
+                <enabled>true</enabled>
+            </releases>
+            <snapshots>
+                <enabled>true</enabled>
+            </snapshots>
+        </repository>
+    </repositories>
+
     <dependencies>
         <!-- Existing Core Project Dependencies -->
         <dependency>
